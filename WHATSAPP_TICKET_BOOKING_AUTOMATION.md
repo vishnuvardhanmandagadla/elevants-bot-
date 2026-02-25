@@ -1,5 +1,146 @@
 # WhatsApp Ticket Booking Automation - Complete API Flow & Implementation Guide
 
+---
+
+## 🛠 Session Updates — Feb 25, 2026
+
+### Topic: Returning User Recognition via `skipregistrationwithbizcard`
+
+---
+
+### 🔍 What Was Investigated
+
+The API endpoint:
+```
+POST https://tsecure.tickets99.com/api/account/skipregistrationwithbizcard?lang=en
+```
+
+was analysed by comparing the **live Android app logs** against our bot implementation to understand why returning users were not being greeted by name on their first WhatsApp message.
+
+**Android log captured:**
+```
+Phonenumber=6303449205 & EventUniqueCode=kikk
+→ Response: Name='Shankar', Email='shankar@eventtitans.com', StatusId=2, IsNewUser=false
+```
+
+---
+
+### ❌ Problem 1 — Empty `EventUniqueCode` returns no profile data
+
+Initial attempt was to call the API with only the phone number (`EventUniqueCode=""`), similar to how `EmailId`, `IPAddress`, etc. are sent empty.
+
+**Result:**
+```
+Phonenumber=6303522272 & EventUniqueCode=
+→ IsNewUser=false, StatusId=2, LoginId=Umvx29cRjadUv5yt/YUkQw==
+→ Name='', EmailId='', CompanyName=''   ← NO PROFILE DATA
+```
+
+The server acknowledges the user exists but **withholds all profile details** (Name, Email, Company) when no `EventUniqueCode` is provided.
+
+---
+
+### ❌ Problem 2 — Scanning random event codes is unreliable
+
+Second attempt: fetch the first 5–10 events from the listing API and try each `UniqueCode` until one returns a Name.
+
+**Problem:** The API only returns a Name when the `EventUniqueCode` belongs to an event **the user actually registered for**. Random event codes from the listing return empty Name even for existing users.
+
+```
+EventUniqueCode=birds-ofparadise-foundation  → Name=''  (user never registered)
+EventUniqueCode=swarnagiri                   → Name='Siva Krishna'  ✅ (user registered here)
+```
+
+This approach was slow (multiple API calls) and unreliable (had to try many codes).
+
+---
+
+### ✅ Fix — Hardcode `EventUniqueCode = "believeit-event"`
+
+After testing, **`believeit-event`** was found to be a platform-wide event that virtually all registered users are linked to. It consistently returns full profile data for any registered phone number.
+
+**Test results:**
+
+| Phone | Name | Email | Company |
+|---|---|---|---|
+| 6303522272 | Vamsi V | — | Ai |
+| 9110360929 | Vishnu Mandagadla | vishnuvardhanmandagadla@gmail.com | T9 |
+| 6303449205 | Shankar | shankar@eventtitans.com | COREVANCE SYSTEMS PRIVATE LIMITED EVENTTITANS |
+
+**Change made in `backend/tickets99_api.py`:**
+
+```python
+# BEFORE
+async def skip_registration(phone: str, event_unique_code: str = "", ...):
+
+# AFTER
+async def skip_registration(phone: str, event_unique_code: str = "believeit-event", ...):
+```
+
+One API call. No scanning. No cache. Full profile returned instantly.
+
+---
+
+### 📋 Changes Made This Session
+
+#### 1. `backend/tickets99_api.py` — `skip_registration()`
+- Changed `event_unique_code` default from `""` to `"believeit-event"`
+- Added `EventUniqueCode` to the print log for easier debugging
+
+#### 2. `backend/whatsapp_handler.py` — `_lookup_user_by_phone()`
+- **Removed:** event scanning loop (tried 5–10 event codes)
+- **Removed:** phone → event code cache system (`phone_event_cache.json`)
+- **Simplified** to a single clean API call using the hardcoded default event code
+- Function now: one call → instant result → full profile or None
+
+```python
+async def _lookup_user_by_phone(phone: str) -> dict | None:
+    stripped = _strip_country_code(phone)
+    reg = await tickets99_api.skip_registration(stripped)  # uses "believeit-event"
+    # returns Name, Email, Company, LoginId, CompanyContactId
+```
+
+#### 3. `backend/whatsapp_handler.py` — First-message greeting
+- Updated greeting for recognized returning users to include name + prompt next action:
+
+```
+Hi Vamsi! 👋 Welcome back to Tickets99.
+
+What would you like to do today?
+• Type book tickets to browse & book an event
+• Or ask me anything about our events!
+```
+
+#### 4. `backend/whatsapp_handler.py` — `_step_select_event()`
+- Fixed: passes `stripped_phone` (without country code) to `skip_registration` at event selection time — consistent with the lookup function
+
+#### 5. `docs/ISSUES.md` *(new file)*
+- Documents the root cause, the failed approaches, the fix, and where/when/why the hardcoded event code is used
+
+---
+
+### 🚀 Outcome
+
+| Message | Before | After |
+|---|---|---|
+| User sends "Hi" | `Hello! How can I assist you today?` | `Hi Vamsi! 👋 Welcome back to Tickets99...` |
+| User selects event | `Hey Vamsi! Good to see you again...` | Same ✅ (unchanged, was already working) |
+| API calls on first message | 1–10 calls (scanning) | **1 call** (instant) |
+
+---
+
+### ⚠️ Maintenance Note
+
+If `"believeit-event"` ever stops returning user profiles (event deleted or users unlinked), update the default in `backend/tickets99_api.py`:
+
+```python
+async def skip_registration(phone: str, event_unique_code: str = "NEW-EVENT-CODE", ...):
+```
+
+Pick any active platform-wide event and test with a few known phone numbers first.
+
+---
+
 ## Overview
 
 This document maps the **entire Tickets99 Android app ticket booking flow** into a format that can be replicated via a **WhatsApp AI chatbot** or **Python automation project**. The goal: a user chats with an AI on WhatsApp, selects an event, picks tickets, pays via a link/QR, and receives their booking confirmation + check-in QR code — all without opening the app or website.
