@@ -607,6 +607,55 @@ async def get_products_by_event(
 
 
 # ---------------------------------------------------------------------------
+# 14. Skip Registration (returning user detection)
+# ---------------------------------------------------------------------------
+
+async def skip_registration(
+    phone: str,
+    event_unique_code: str = "believeit-event",
+    phone_code: str = "IN",
+    phone_dial_code: str = "+91",
+) -> dict:
+    """Check if a phone number belongs to a returning user.
+
+    Calls skipregistrationwithbizcard — no auth token required.
+    Matches the exact form body the Android app sends.
+    EventUniqueCode defaults to "believeit-event" — the fixed event used
+    for all user lookups across the platform.
+    Returns full response dict with IsNewUser, Name, EmailId, etc.
+    Returns empty dict on any error.
+    """
+    try:
+        client = _get_client()
+        resp = await client.post(
+            f"{_api_base()}/api/account/skipregistrationwithbizcard?lang=en",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            data={
+                "EmailId": "",
+                "IPAddress": "",
+                "Location": "",
+                "Browser": "",
+                "Latitude": "",
+                "Longitude": "",
+                "CountryName": "",
+                "PhoneCode": phone_code,
+                "PhoneDialCode": phone_dial_code,
+                "Phonenumber": phone,
+                "EventUniqueCode": event_unique_code,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        print(f"  [T99-API] skip_registration: IsNewUser={data.get('IsNewUser')}, "
+              f"StatusId={data.get('StatusId')}, Name={data.get('Name')!r}, "
+              f"EventUniqueCode={event_unique_code!r}")
+        return data
+    except Exception as e:
+        print(f"  [T99-API] skip_registration error: {e}")
+        return {}
+
+
+# ---------------------------------------------------------------------------
 # 13. Get Cart Items by Session
 # ---------------------------------------------------------------------------
 

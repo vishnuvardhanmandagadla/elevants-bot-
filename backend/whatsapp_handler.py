@@ -33,6 +33,11 @@ _DEDUP_TTL = 60  # seconds
 PAGE_SIZE = 10  # WhatsApp list supports max 10 rows
 MAX_TICKETS = 10
 
+
+# ---------------------------------------------------------------------------
+# Attendee field definitions per category
+# ---------------------------------------------------------------------------
+
 CATEGORY_FIELDS = {
     "student": [
         {"key": "name", "prompt": "What's your full name?", "type": "text"},
@@ -254,6 +259,41 @@ async def handle_message(body: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# User lookup — call skip_registration API on first message
+# ---------------------------------------------------------------------------
+
+async def _lookup_user_by_phone(phone: str) -> dict | None:
+    """Look up a WhatsApp user via skipregistrationwithbizcard API.
+
+    Sends only the mobile number, PhoneCode, and PhoneDialCode.
+    EventUniqueCode is left empty — the server resolves the user by phone alone.
+
+    Returns a profile dict if the user exists in the CRM, or None.
+    """
+    stripped = _strip_country_code(phone)
+    try:
+        reg = await tickets99_api.skip_registration(stripped)  # EventUniqueCode=""
+        if not reg or reg.get("IsNewUser", True) or reg.get("StatusId") != 2:
+            return None
+        api_name = f"{(reg.get('Name') or '')} {(reg.get('lastname') or '')}".strip()
+        if not api_name:
+            return None
+        print(f"  [WA] Recognized user: {api_name} ({stripped})")
+        return {
+            "name": api_name,
+            "email": (reg.get("EmailId") or "").strip(),
+            "phone": (reg.get("Number") or stripped).strip(),
+            "company": (reg.get("CompanyName") or "").strip(),
+            "designation": (reg.get("JobTitle") or "").strip(),
+            "login_id": reg.get("LoginId", ""),
+            "company_contact_id": reg.get("CompanyContactId", ""),
+        }
+    except Exception as e:
+        print(f"  [WA] _lookup_user_by_phone error: {e}")
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Message processing — routes to booking or general chat
 # ---------------------------------------------------------------------------
 
@@ -267,6 +307,22 @@ async def _process_message(phone: str, text: str) -> list[dict]:
     add_message(session_id, "user", text)
 
     lower = text.lower().strip()
+
+    # --- Recognize user on first message via skip_registration API ---
+    greeting_msg: list[dict] = []
+    if not session.get("_wa_identified"):
+        session["_wa_identified"] = True
+        profile = await _lookup_user_by_phone(phone)
+        if profile:
+            session["wa_user_profile"] = profile
+            first_name = profile["name"].split()[0]
+            greeting_msg = [{"type": "text",
+                "body": (
+                    f"Hi {first_name}! 👋 Welcome back to Tickets99.\n\n"
+                    f"What would you like to do today?\n"
+                    f"• Type *book tickets* to browse & book an event\n"
+                    f"• Or ask me anything about our events!"
+                )}]
 
     # Check for active booking flow
     wa_booking = session.get("wa_booking")
@@ -283,7 +339,7 @@ async def _process_message(phone: str, text: str) -> list[dict]:
             body = r.get("body", r.get("caption", ""))
             if body:
                 add_message(session_id, "assistant", body)
-        return replies
+        return greeting_msg + replies
 
     # Check if user wants to start booking
     intent, _ = classify_intent(text)
@@ -293,12 +349,12 @@ async def _process_message(phone: str, text: str) -> list[dict]:
             body = r.get("body", r.get("caption", ""))
             if body:
                 add_message(session_id, "assistant", body)
-        return replies
+        return greeting_msg + replies
 
     # General RAG response
     reply = await generate_response(brand, text, session_id)
     add_message(session_id, "assistant", reply)
-    return [{"type": "text", "body": reply}]
+    return greeting_msg + [{"type": "text", "body": reply}]
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +369,11 @@ async def _start_booking(session: dict, phone: str) -> list[dict]:
         return [{"type": "text", "body":
             "I'd love to help you book tickets, but I couldn't fetch events right now. "
             "Please try again later or browse at https://www.tickets99.com"}]
+
+    # Carry over user profile from first-message lookup (if recognized)
+    profile = session.get("wa_user_profile") or {}
+    prefill = {k: v for k, v in profile.items()
+               if k in ("name", "email", "phone", "company", "designation") and v}
 
     session["wa_booking"] = {
         "active": True,
@@ -331,7 +392,7 @@ async def _start_booking(session: dict, phone: str) -> list[dict]:
         "num_tickets": 1,
         "category": DEFAULT_CATEGORY,
         "field_index": 0,
-        "details": {},
+        "details": prefill,
         "user_phone": _strip_country_code(phone),
         "user_token": "",
         "user_login_id": "",
@@ -342,6 +403,9 @@ async def _start_booking(session: dict, phone: str) -> list[dict]:
         "otp_registration_id": "",
         "otp_random_key": "",
         "otp_is_new_user": False,
+        "skip_reg_data": profile if prefill else None,
+        "skip_reg_login_id": profile.get("login_id", ""),
+        "skip_reg_company_contact_id": profile.get("company_contact_id", ""),
     }
 
     return _build_event_list(events, page=0)
@@ -389,6 +453,8 @@ async def _handle_booking_step(session: dict, phone: str, text: str) -> list[dic
         return await _step_select_tickets(state, text, lower)
     elif step == "ask_quantity":
         return await _step_ask_quantity(state, text, lower)
+    elif step == "confirm_details":
+        return _step_confirm_details(state, text, lower)
     elif step == "collect_details":
         return _step_collect_details(state, text)
     elif step == "send_otp":
@@ -428,6 +494,39 @@ async def _step_select_event(state: dict, text: str, lower: str) -> list[dict]:
     state["selected_event"] = event
     enc_id = event.get("EncryptEventId", event.get("EventId", ""))
 
+    # --- Check if user is a returning user for this event (skip_registration API) ---
+    unique_code = (event.get("UniqueCode") or "").strip()
+    user_phone = state["user_phone"]
+    recognized_greeting: list[dict] = []
+    if unique_code and user_phone:
+        try:
+            stripped_phone = _strip_country_code(user_phone)
+            reg = await tickets99_api.skip_registration(stripped_phone, unique_code)
+            if reg and not reg.get("IsNewUser", True) and reg.get("StatusId") == 2:
+                api_name = f"{(reg.get('Name') or '')} {(reg.get('lastname') or '')}".strip()
+                if api_name:
+                    state["skip_reg_data"] = reg
+                    state["skip_reg_login_id"] = str(reg.get("LoginId", ""))
+                    state["skip_reg_company_contact_id"] = str(reg.get("CompanyContactId", ""))
+                    state["details"] = {
+                        "name": api_name,
+                        "email": (reg.get("EmailId") or "").strip(),
+                        "phone": (reg.get("Number") or stripped_phone).strip(),
+                    }
+                    company = (reg.get("CompanyName") or "").strip()
+                    designation = (reg.get("JobTitle") or "").strip()
+                    if company:
+                        state["details"]["company"] = company
+                    if designation:
+                        state["details"]["designation"] = designation
+                    first = api_name.split()[0]
+                    recognized_greeting = [{"type": "text",
+                        "body": f"Hey {first}! Good to see you again. "
+                                f"Let's get you booked for *{event.get('EventName', '')}*."}]
+                    print(f"  [WA] Recognized {first} for event {unique_code}")
+        except Exception as e:
+            print(f"  [WA] skip_registration at event select: {e}")
+
     # Try to get event overview for recurring check
     token = settings.events_api_token
     login_id = settings.events_api_user_id
@@ -449,11 +548,12 @@ async def _step_select_event(state: dict, text: str, lower: str) -> list[dict]:
 
         if dates:
             state["step"] = "select_date"
-            return _build_date_selection(name, dates)
+            return recognized_greeting + _build_date_selection(name, dates)
         # No dates returned — fall through to tickets
 
     # Non-recurring or no dates — go to ticket selection
-    return await _fetch_and_show_tickets(state, enc_id, token, login_id, name)
+    ticket_msgs = await _fetch_and_show_tickets(state, enc_id, token, login_id, name)
+    return recognized_greeting + ticket_msgs
 
 
 def _build_date_selection(event_name: str, dates: list[dict]) -> list[dict]:
@@ -652,13 +752,45 @@ async def _step_ask_quantity(state: dict, text: str, lower: str) -> list[dict]:
         return [{"type": "text", "body": f"Please choose between 1 and {max_qty} tickets."}]
 
     state["num_tickets"] = num
-    state["step"] = "collect_details"
-    state["field_index"] = 0
 
     category = (state["selected_event"].get("OptionViewType") or DEFAULT_CATEGORY).lower()
     if category not in CATEGORY_FIELDS:
         category = DEFAULT_CATEGORY
     state["category"] = category
+
+    # --- Returning user: details already prefilled from event selection ---
+    details = state.get("details", {})
+    if details.get("name") and details.get("email") and state.get("skip_reg_data"):
+        # Already recognized at event selection — go straight to confirm
+        state["step"] = "confirm_details"
+        full_name = details["name"]
+        email = details["email"]
+        phone_val = details.get("phone", state["user_phone"])
+        company = details.get("company", "")
+        designation = details.get("designation", "")
+
+        lines = [
+            f"{full_name.split()[0]}, I already have your details:",
+            f"  Name: {full_name}",
+            f"  Email: {email}",
+            f"  Phone: {phone_val}",
+        ]
+        if company:
+            lines.append(f"  Company: {company}")
+        if designation:
+            lines.append(f"  Designation: {designation}")
+        lines.append("\nShall I use these?")
+
+        return [{"type": "buttons",
+                 "body": "\n".join(lines),
+                 "buttons": [
+                     {"id": "confirm_yes", "title": "Yes, continue"},
+                     {"id": "confirm_edit", "title": "Edit details"},
+                 ]}]
+
+    # New user or skip_registration unavailable — normal detail collection
+    state["step"] = "collect_details"
+    state["field_index"] = 0
     fields = CATEGORY_FIELDS[category]
 
     intro = ""
@@ -666,6 +798,41 @@ async def _step_ask_quantity(state: dict, text: str, lower: str) -> list[dict]:
         intro = f"Since this is a {category.capitalize()} event, I'll need a few details.\n"
 
     return [{"type": "text", "body": f"{intro}{fields[0]['prompt']}"}]
+
+
+# ---------------------------------------------------------------------------
+# Step: Confirm Details (returning user)
+# ---------------------------------------------------------------------------
+
+def _step_confirm_details(state: dict, text: str, lower: str) -> list[dict]:
+    """Handle response to prefilled details confirmation."""
+    if lower in ("yes", "confirm_yes", "yes, continue", "correct", "ok", "y"):
+        # Accept prefilled details — proceed to OTP
+        state["step"] = "send_otp"
+        phone = state["user_phone"]
+        return [{"type": "buttons",
+                 "body": f"Great! I'll send an OTP to +91 {phone} for verification.",
+                 "buttons": [
+                     {"id": "otp_send", "title": "Send OTP"},
+                     {"id": "otp_cancel", "title": "Cancel"},
+                 ]}]
+
+    if lower in ("no", "edit", "confirm_edit", "edit details", "change", "n"):
+        # Clear prefilled details — start normal collection
+        state["details"] = {}
+        state["step"] = "collect_details"
+        state["field_index"] = 0
+        fields = CATEGORY_FIELDS.get(state["category"], CATEGORY_FIELDS[DEFAULT_CATEGORY])
+        return [{"type": "text", "body":
+            f"No problem, let's fill in your details.\n{fields[0]['prompt']}"}]
+
+    # Unrecognized — re-prompt
+    return [{"type": "buttons",
+             "body": "Please choose one of the options below:",
+             "buttons": [
+                 {"id": "confirm_yes", "title": "Yes, continue"},
+                 {"id": "confirm_edit", "title": "Edit details"},
+             ]}]
 
 
 # ---------------------------------------------------------------------------
@@ -978,11 +1145,13 @@ async def _step_confirm(state: dict, session: dict, phone: str, lower: str) -> l
     session.pop("wa_booking", None)
 
     # --- Free ticket: order complete! ---
+    user_first = first_name or details.get("name", "").split()[0] if details.get("name") else ""
     if is_order_generated and is_payment_collected and total_to_pay == 0:
         ticket_name = state.get("selected_ticket", {}).get("TicketName", "Ticket")
         num = state["num_tickets"]
+        greeting = f"Congratulations {user_first}! " if user_first else ""
         msg = (
-            f"Booking confirmed! 🎉\n\n"
+            f"{greeting}Booking confirmed! 🎉\n\n"
             f"*{event.get('EventName', '')}*\n"
             f"Ticket: {ticket_name} x {num}\n"
             f"Order ID: {order_id}\n"
@@ -997,9 +1166,10 @@ async def _step_confirm(state: dict, session: dict, phone: str, lower: str) -> l
     checkout_url = state.get("checkout_url", "") or tickets99_api.build_booking_url(event)
     razorpay_order_id = order_result.get("razorpay_orderid", "")
     cur = tickets99_api.currency_symbol(event)
+    greeting = f"{user_first}, your " if user_first else ""
 
     msg = (
-        f"Order created! 🎫\n\n"
+        f"{greeting}Order created! 🎫\n\n"
         f"*{event.get('EventName', '')}*\n"
         f"Order ID: {order_id}\n"
         f"Amount: {cur}{total_to_pay:,.0f}\n\n"
