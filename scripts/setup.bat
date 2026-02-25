@@ -25,9 +25,9 @@ if errorlevel 1 (
 )
 
 :: Pull Ollama model
-echo [3/4] Pulling phi3:mini model via Ollama...
+echo [3/4] Pulling qwen2.5:1.5b model via Ollama...
 echo (Make sure Ollama is installed and running)
-ollama pull phi3:mini
+ollama pull qwen2.5:1.5b
 if errorlevel 1 (
     echo [WARN] Could not pull model. Make sure Ollama is installed.
     echo        The chatbot will still work in fallback mode without Ollama.

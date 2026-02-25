@@ -1,5 +1,9 @@
 import json
+import os
 from pathlib import Path
+
+# Disable ChromaDB telemetry before importing (fixes "capture() takes 1 positional argument" warnings)
+os.environ["ANONYMIZED_TELEMETRY"] = "False"
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings

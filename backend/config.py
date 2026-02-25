@@ -11,6 +11,29 @@ class Settings(BaseSettings):
     app_port: int = 8000
     chroma_db_path: str = str(BASE_DIR / "chroma_db")
 
+    # Events API (Tickets99)
+    events_api_url: str = "https://tsecure.tickets99.com/api/event/getalleventlistforweb?lang=en"
+    events_api_token: str = ""
+    events_api_user_id: str = ""
+
+    # Tickets99 API base URLs
+    tickets99_api_base: str = "https://tsecure.tickets99.com"
+    tickets99_checkout_base: str = "https://secure.tickets99.com"
+
+    # WhatsApp Business API
+    whatsapp_access_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_verify_token: str = "tickets99_whatsapp_verify"
+    whatsapp_api_version: str = "v21.0"
+
+    # Razorpay
+    razorpay_key_id: str = ""
+    razorpay_key_secret: str = ""
+    razorpay_webhook_secret: str = ""
+
+    # Server public URL (for Razorpay callback / WhatsApp webhook)
+    public_base_url: str = ""
+
     model_config = {"env_file": str(BASE_DIR / ".env"), "extra": "ignore"}
 
 
@@ -24,8 +47,8 @@ BRAND_CONFIGS = {
         "prompt_file": str(BASE_DIR / "prompts" / "ticket99_system.txt"),
         "faq_file": str(BASE_DIR / "knowledge" / "ticket99_faqs.json"),
         "docs_dir": str(BASE_DIR / "knowledge" / "ticket99_docs"),
-        "support_email": "support@tickets99.com",
-        "support_phone": "+91 9876543210",
+        "support_email": "info@tickets99.com",
+        "support_phone": "+91 9652095793",
         "website": "https://www.tickets99.com",
         "primary_color": "#f97316",
         "secondary_color": "#ef4444",
@@ -56,28 +79,40 @@ INTENT_DEFINITIONS = {
         ],
         "priority": 1,
     },
+    "chitchat": {
+        "keywords": [
+            "my name is", "my name's", "i am called", "call me",
+            "whats my name", "what's my name", "do you know my name",
+            "who am i", "remember my name", "my nave is",
+            "how are you", "how r u", "how are u",
+            "what is your name", "what's your name", "whats your name",
+            "who are you", "are you a bot", "are you human",
+            "are you real", "are you ai",
+        ],
+        "priority": 2,
+    },
     "farewell": {
         "keywords": [
             "bye", "goodbye", "see you", "see ya", "cya", "later",
             "gtg", "gotta go", "take care", "good night", "goodnight",
             "bye bye", "byebye",
         ],
-        "priority": 2,
+        "priority": 3,
     },
     "gratitude": {
         "keywords": [
             "thanks", "thank you", "thank u", "thankyou", "thx", "ty",
             "tysm", "appreciate", "thanks a lot", "thanks so much",
         ],
-        "priority": 3,
+        "priority": 4,
     },
     "refund": {
         "keywords": ["refund", "money back", "refund policy"],
-        "priority": 4,
+        "priority": 5,
     },
     "cancel": {
         "keywords": ["cancel", "cancellation"],
-        "priority": 5,
+        "priority": 6,
     },
     "pricing": {
         "keywords": [
@@ -85,7 +120,7 @@ INTENT_DEFINITIONS = {
             "charge", "charges", "how much", "expensive", "cheap",
             "free", "money", "subscription", "plans", "rate", "rates",
         ],
-        "priority": 6,
+        "priority": 7,
     },
     "organizer": {
         "keywords": [
@@ -94,16 +129,24 @@ INTENT_DEFINITIONS = {
             "list event", "manage event", "event management",
             "event platform", "how to create",
         ],
-        "priority": 7,
+        "priority": 8,
+    },
+    "booking": {
+        "keywords": [
+            "book ticket", "book tickets", "book a ticket", "booking",
+            "i want to book", "want to book", "book now", "reserve ticket",
+            "reserve tickets", "buy ticket", "buy tickets", "purchase ticket",
+            "get ticket", "get tickets", "i need tickets", "i want tickets",
+        ],
+        "priority": 9,
     },
     "attendee": {
         "keywords": [
-            "buy ticket", "purchase ticket", "book ticket", "find event",
-            "attend", "attending", "upcoming event", "events near",
-            "browse event", "looking for event", "want to attend",
-            "find tickets", "get tickets", "show me events",
+            "find event", "attend", "attending", "upcoming event",
+            "events near", "browse event", "looking for event",
+            "want to attend", "find tickets", "show me events",
         ],
-        "priority": 8,
+        "priority": 10,
     },
     "partnership": {
         "keywords": [
@@ -111,7 +154,7 @@ INTENT_DEFINITIONS = {
             "collaborate", "collaboration", "b2b", "bulk",
             "reseller", "venue partnership", "corporate solutions",
         ],
-        "priority": 9,
+        "priority": 11,
     },
     "support": {
         "keywords": [
@@ -119,21 +162,21 @@ INTENT_DEFINITIONS = {
             "not working", "bug", "error", "something went wrong",
             "broken", "doesnt work", "cant access",
         ],
-        "priority": 10,
+        "priority": 12,
     },
     "contact": {
         "keywords": [
             "contact", "reach", "call", "phone", "email",
             "whatsapp", "address", "office",
         ],
-        "priority": 11,
+        "priority": 13,
     },
     "features": {
         "keywords": [
             "feature", "features", "what do you offer",
             "services", "functionality", "capabilities",
         ],
-        "priority": 12,
+        "priority": 14,
     },
     "about": {
         "keywords": [
@@ -141,7 +184,7 @@ INTENT_DEFINITIONS = {
             "what does tickets99 do", "about your company", "about your platform",
             "what is eventitans", "about eventitans", "tell me about eventitans",
         ],
-        "priority": 13,
+        "priority": 15,
     },
     "payment": {
         "keywords": [
@@ -149,28 +192,28 @@ INTENT_DEFINITIONS = {
             "stripe", "gpay", "paytm", "payment method",
             "how to pay", "payment options",
         ],
-        "priority": 14,
+        "priority": 16,
     },
     "checkin": {
         "keywords": [
             "check-in", "checkin", "qr code", "qr",
             "scan", "entry", "barcode",
         ],
-        "priority": 15,
+        "priority": 17,
     },
     "analytics": {
         "keywords": [
             "analytics", "dashboard", "reports",
             "insights", "statistics",
         ],
-        "priority": 16,
+        "priority": 18,
     },
     "security": {
         "keywords": [
             "secure", "security", "safe", "trust",
             "reliable", "encryption", "privacy", "data protection",
         ],
-        "priority": 17,
+        "priority": 19,
     },
     "getting_started": {
         "keywords": [
@@ -178,7 +221,7 @@ INTENT_DEFINITIONS = {
             "create account", "onboard", "how do i begin",
             "how do i start", "getting started",
         ],
-        "priority": 18,
+        "priority": 20,
     },
     "cities": {
         "keywords": [
@@ -188,14 +231,14 @@ INTENT_DEFINITIONS = {
             "hyderabad", "delhi", "mumbai", "bangalore", "bengaluru",
             "jaipur", "chennai", "noida",
         ],
-        "priority": 19,
+        "priority": 21,
     },
     "discount": {
         "keywords": [
             "discount", "promo", "coupon", "offer",
             "early bird", "group discount", "promo code",
         ],
-        "priority": 20,
+        "priority": 22,
     },
 }
 

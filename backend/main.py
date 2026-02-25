@@ -1,4 +1,17 @@
 import os
+
+# Disable ChromaDB telemetry warnings
+os.environ["ANONYMIZED_TELEMETRY"] = "False"
+
+# Patch posthog to prevent "capture() takes 1 positional argument" warnings
+try:
+    import posthog
+    posthog.capture = lambda *args, **kwargs: None
+    posthog.Posthog = lambda *args, **kwargs: type('MockPosthog', (), {'capture': lambda *a, **k: None})()
+except ImportError:
+    pass
+
+import asyncio
 import re
 import time
 import json
@@ -20,6 +33,8 @@ from conversation_manager import (
     clear_session,
     cleanup_expired,
 )
+from intent_classifier import classify_intent
+from booking_handler import start_booking, handle_booking_step
 import vector_store
 from whatsapp_handler import verify_webhook, handle_message
 
@@ -83,12 +98,48 @@ async def _handle_chat(brand: str, request: Request) -> JSONResponse:
         conversation_id = session_id or f"{brand}_{int(time.time() * 1000)}"
 
         # Ensure session exists
-        get_or_create_session(conversation_id)
+        session = get_or_create_session(conversation_id)
 
         # Add user message
         add_message(conversation_id, "user", message)
 
-        # Generate response
+        # --- Booking flow intercept ---
+        booking_state = session.get("booking_state")
+
+        if booking_state and booking_state.get("active"):
+            # Active booking in progress — route to booking handler
+            result = await handle_booking_step(session, message, brand)
+            assistant_message = result["message"]
+
+            # Save completed booking
+            if result.get("completed") and result.get("data"):
+                _save_booking(result["data"])
+
+            add_message(conversation_id, "assistant", assistant_message)
+            return JSONResponse({
+                "success": True,
+                "message": assistant_message,
+                "sessionId": conversation_id,
+                "showForm": None,
+                "brand": brand,
+            })
+
+        # --- Check if user wants to start booking ---
+        intent, _ = classify_intent(message)
+
+        if intent == "booking":
+            result = await start_booking(session, brand)
+            assistant_message = result["message"]
+            add_message(conversation_id, "assistant", assistant_message)
+            return JSONResponse({
+                "success": True,
+                "message": assistant_message,
+                "sessionId": conversation_id,
+                "showForm": None,
+                "brand": brand,
+            })
+
+        # --- Normal RAG pipeline ---
         assistant_message = await generate_response(brand, message, conversation_id)
 
         # Check for lead form trigger
@@ -138,12 +189,52 @@ async def capture_lead(request: Request):
         lead_data["timestamp"] = datetime.now().isoformat()
         lead_data["source"] = "chatbot"
 
-        print(f"  [LEAD] {json.dumps(lead_data, indent=2)}")
+        # Save to leads.json file
+        leads_file = BASE_DIR / "leads.json"
+        existing_leads = []
+        if leads_file.exists():
+            try:
+                existing_leads = json.loads(leads_file.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, Exception):
+                existing_leads = []
+
+        existing_leads.append(lead_data)
+        leads_file.write_text(json.dumps(existing_leads, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        print(f"  [LEAD] Saved ({len(existing_leads)} total): {lead_data.get('name', 'unknown')} - {lead_data.get('email', 'no email')}")
 
         return JSONResponse({"success": True, "message": "Lead captured successfully"})
     except Exception as e:
         print(f"  [ERROR] Lead error: {e}")
         return JSONResponse({"error": "Failed to submit lead"}, status_code=500)
+
+
+# --- Bookings ---
+
+def _save_booking(booking_data: dict) -> None:
+    """Append a booking record to bookings.json."""
+    bookings_file = BASE_DIR / "bookings.json"
+    existing = []
+    if bookings_file.exists():
+        try:
+            existing = json.loads(bookings_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, Exception):
+            existing = []
+    existing.append(booking_data)
+    bookings_file.write_text(json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"  [BOOKING] Saved ({len(existing)} total): {booking_data.get('reference', '?')} — {booking_data.get('event_name', '?')}")
+
+
+@app.get("/api/bookings")
+async def list_bookings():
+    bookings_file = BASE_DIR / "bookings.json"
+    if not bookings_file.exists():
+        return JSONResponse([])
+    try:
+        data = json.loads(bookings_file.read_text(encoding="utf-8"))
+        return JSONResponse(data)
+    except Exception:
+        return JSONResponse([])
 
 
 # --- WhatsApp endpoints ---
@@ -155,8 +246,19 @@ async def whatsapp_verify(request: Request):
 
 @app.post("/api/whatsapp/webhook")
 async def whatsapp_incoming(request: Request):
-    result = await handle_message(request)
-    return JSONResponse(result)
+    # Return 200 immediately so Meta doesn't retry the webhook.
+    # Process the message in the background.
+    body = await request.json()
+    asyncio.create_task(_process_whatsapp(body))
+    return JSONResponse({"status": "ok"})
+
+
+async def _process_whatsapp(body: dict):
+    """Process WhatsApp message in the background."""
+    try:
+        await handle_message(body)
+    except Exception as e:
+        print(f"  [WA] Background processing error: {e}")
 
 
 # --- Health check ---

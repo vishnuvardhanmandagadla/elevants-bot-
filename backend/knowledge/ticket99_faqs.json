@@ -81,12 +81,12 @@
   },
   {
     "question": "Can I get a refund?",
-    "answer": "Refund policies are set by individual event organizers. Check the event page for refund terms, or contact the organizer directly. You can also email support@tickets99.com with your booking ID.",
+    "answer": "Refund policies are set by individual event organizers. Check the event page for refund terms, or contact the organizer directly. You can also email info@tickets99.com with your booking ID.",
     "category": "attendee"
   },
   {
     "question": "How do I cancel a ticket?",
-    "answer": "To cancel a ticket, check the event page for the cancellation policy. You can also email support@tickets99.com with your booking details and we'll assist you.",
+    "answer": "To cancel a ticket, check the event page for the cancellation policy. You can also email info@tickets99.com with your booking details and we'll assist you.",
     "category": "attendee"
   },
   {
@@ -131,7 +131,7 @@
   },
   {
     "question": "Does Tickets99 offer API access?",
-    "answer": "Yes! We offer API access for custom integrations. Email our team at support@tickets99.com and they'll share the documentation and help you set it up.",
+    "answer": "Yes! We offer API access for custom integrations. Email our team at info@tickets99.com and they'll share the documentation and help you set it up.",
     "category": "features"
   },
   {
@@ -206,7 +206,7 @@
   },
   {
     "question": "Can I integrate Tickets99 with my CRM?",
-    "answer": "Yes, we offer API access and webhook support for custom integrations with CRM systems and other tools. Contact support@tickets99.com for documentation.",
+    "answer": "Yes, we offer API access and webhook support for custom integrations with CRM systems and other tools. Contact info@tickets99.com for documentation.",
     "category": "features"
   },
   {
@@ -288,5 +288,110 @@
     "question": "How does Tickets99 handle payments securely?",
     "answer": "Tickets99 uses Stripe for payment processing. Credit card details are handled exclusively by PCI-DSS certified third parties and are never stored on Tickets99 servers. All transactions use industry-standard encryption.",
     "category": "security"
+  },
+  {
+    "question": "What is the GST number of Tickets99?",
+    "answer": "Tickets99's GST number is 36AAHCE9506H1ZH. The legal entity is ELEVENTS METAESTATE PRIVATE LIMITED with CIN: U62099TS2024PTC180666.",
+    "category": "about"
+  },
+  {
+    "question": "Who are the team members at Tickets99?",
+    "answer": "Key team members include: Siva Krishna Vangala (CEO), Divya Somarapu (Co-Founder), Tejasvi Gunnam (HR Manager), Samanta Raju (Accounting), Karteek Panakani (Product Architect/Lead), Lalu Naik (Senior UI/UX), Srivani Gundeti (Designer), Vedavyas and Santhosh Kumar (Business Development), and Pavan Kalyan, Ankit Kumar, Vinakoti Satyavinay, Ch. Murari (QA and Support).",
+    "category": "about"
+  },
+  {
+    "question": "Can I transfer my ticket to someone else?",
+    "answer": "Ticket transfer policies depend on the event organizer. Check the event page for transfer options, or contact info@tickets99.com with your booking details for assistance.",
+    "category": "attendee"
+  },
+  {
+    "question": "Is there a limit on how many tickets I can buy?",
+    "answer": "Ticket limits are set by the event organizer. Some events have per-person limits to ensure fair access. Check the event page for specific limits on your event.",
+    "category": "attendee"
+  },
+  {
+    "question": "Can I change my ticket details after booking?",
+    "answer": "Changes to ticket details depend on the event organizer's policy. Contact the organizer or email info@tickets99.com with your booking ID for assistance with changes.",
+    "category": "attendee"
+  },
+  {
+    "question": "How quickly are tickets delivered after purchase?",
+    "answer": "Tickets are delivered instantly to your email after purchase. You can also access them anytime in your Tickets99 account under 'My Tickets'.",
+    "category": "attendee"
+  },
+  {
+    "question": "How do I book group tickets?",
+    "answer": "Many events offer group ticket options with discounts. Select the group ticket type on the event page, choose your quantity, and apply any group discount codes at checkout.",
+    "category": "attendee"
+  },
+  {
+    "question": "What are the requirements to list an event on Tickets99?",
+    "answer": "To list an event, you need: a free Tickets99 account, event details (name, date, venue, description), ticket types and pricing, and at least one event image. The listing process takes under 5 minutes!",
+    "category": "organizer"
+  },
+  {
+    "question": "How do I complain or escalate an issue?",
+    "answer": "For complaints or escalation, email info@tickets99.com with your booking ID and details. You can also call +91 9652095793 (India) or +1(470)296-4145 (US). Our team responds within 24 hours.",
+    "category": "support"
+  },
+  {
+    "question": "Does Tickets99 support WhatsApp?",
+    "answer": "WhatsApp support is coming soon! Currently you can reach us at info@tickets99.com or call +91 9652095793 (India) for immediate assistance.",
+    "category": "support"
+  },
+  {
+    "question": "Who is the CEO of Tickets99?",
+    "answer": "Siva Krishna Vangala is the CEO and Founder of Tickets99. He holds a Master's degree from North Carolina State University, is Six Sigma Green Belt certified, and previously worked at Fortune 500 companies like UPS, BMW, ADP, and Equifax.",
+    "category": "about"
+  },
+  {
+    "question": "Can I host events in multiple cities on Tickets99?",
+    "answer": "Yes! You can list events in any of our active cities: Hyderabad, Delhi, Mumbai, Bangalore, Jaipur, Chennai, and Noida. You can also create virtual events accessible from anywhere via Zoom integration.",
+    "category": "organizer"
+  },
+  {
+    "question": "Does Tickets99 provide customer support in Hindi or Telugu?",
+    "answer": "Yes! Our chatbot supports Hindi, Telugu, and other Indian languages. For human support, reach out to info@tickets99.com or call +91 9652095793.",
+    "category": "support"
+  },
+  {
+    "question": "What is the Tickets99 website URL?",
+    "answer": "The official Tickets99 website is https://www.tickets99.com. You can browse events, buy tickets, and sign up as an organizer there.",
+    "category": "about"
+  },
+  {
+    "question": "What events are available right now?",
+    "answer": "To see all currently available events, visit https://www.tickets99.com and browse by city, category, or date. We have events across Hyderabad, Delhi, Mumbai, Bangalore, Jaipur, Chennai, and Noida. I don't have access to live event listings, so the website is the best place to explore!",
+    "category": "attendee"
+  },
+  {
+    "question": "Show me another event or more events",
+    "answer": "I don't have access to live event listings, but you can browse all available events at https://www.tickets99.com! Filter by city, event type, or date to find exactly what you're looking for.",
+    "category": "attendee"
+  },
+  {
+    "question": "Can you recommend an event for me?",
+    "answer": "I can't see live event listings, but you can explore events by category at https://www.tickets99.com! We have concerts, comedy shows, theater, sports, conferences, workshops, and festivals across 7+ Indian cities.",
+    "category": "attendee"
+  },
+  {
+    "question": "What events are happening in Hyderabad or Delhi or Mumbai?",
+    "answer": "To see events in a specific city, visit https://www.tickets99.com and filter by your city. We have events across Hyderabad, Delhi, Mumbai, Bangalore, Jaipur, Chennai, and Noida covering concerts, comedy, theater, sports, and more!",
+    "category": "attendee"
+  },
+  {
+    "question": "Can I book tickets through the chatbot?",
+    "answer": "Yes! Just say 'book tickets' or 'I want to book tickets' and I'll show you available events. You can pick an event, enter your details, and I'll give you the payment link to complete your booking on tickets99.com.",
+    "category": "booking"
+  },
+  {
+    "question": "How does chatbot ticket booking work?",
+    "answer": "The booking flow is simple: I show you available events, you pick one, tell me how many tickets you need, and provide a few details (name, email, phone — and extra fields for student or corporate events). Then I'll give you a direct link to complete payment on tickets99.com.",
+    "category": "booking"
+  },
+  {
+    "question": "Can I cancel a booking started in the chatbot?",
+    "answer": "Yes! At any point during the booking process, just type 'cancel' and the booking will be cancelled. If you've already completed payment on tickets99.com, contact info@tickets99.com for cancellation help.",
+    "category": "booking"
   }
 ]

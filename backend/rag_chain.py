@@ -89,6 +89,9 @@ def _fallback_response(brand: str, user_message: str, rag_context: list[dict], i
     if intent == "greeting":
         return f"Hello! Welcome to {brand_name}. How can I help you today? You can ask me about events, pricing, features, or partnerships!"
 
+    if intent == "chitchat":
+        return f"Hey there! I'm the {brand_name} assistant. Feel free to ask me about events, ticketing, pricing, or anything else!"
+
     if intent == "farewell":
         return f"Goodbye! Visit {website} anytime. Have a great day!"
 
@@ -116,6 +119,9 @@ def _fallback_response(brand: str, user_message: str, rag_context: list[dict], i
 
     if intent == "organizer":
         return f"{brand_name} makes it easy to organize events! Free to start, quick setup, and powerful tools. What type of event are you planning?"
+
+    if intent == "booking":
+        return f"I can help you book tickets! Just say \"book tickets\" and I'll show you available events."
 
     if intent == "attendee":
         return f"You can browse and buy tickets at {website}! We have events across multiple cities. Any specific event type you're looking for?"
@@ -179,6 +185,75 @@ def _get_http_client() -> httpx.AsyncClient:
     return _http_client
 
 
+def _clean_response(answer: str, brand: str, rag_context: list[dict], intent: str | None) -> str:
+    """Post-process LLM output to catch hallucinations and enforce quality.
+
+    Small models (1.5B) often invent event names, venues, dates etc.
+    This function detects and replaces hallucinated content.
+    Only runs hallucination checks on event-related queries to avoid false positives.
+    """
+    import re as _re
+
+    lower = answer.lower()
+
+    # Only check for hallucinations on event-related intents where the model
+    # is likely to invent fake event names, venues, dates, etc.
+    event_intents = {"attendee", "organizer", "cities"}
+
+    should_check_hallucination = intent in event_intents
+
+    if should_check_hallucination:
+        # Collect all known facts from RAG context for verification
+        known_text = " ".join(
+            (c.get("question", "") + " " + c.get("answer", "")).lower()
+            for c in rag_context
+        )
+
+        # Detect hallucinated event names: patterns like "the [Something] [Event Type]"
+        hallucination_patterns = [
+            r'(?:the |a |an )?(?:upcoming |latest |next |great |grand )[a-z]+ (?:concert|show|festival|event|showcase|fair|expo|marathon|match|game)',
+            r'(?:by |featuring |with |starring )\b[A-Z][a-z]+ [A-Z][a-z]+\b',
+            r'(?:at the |at |in the )\b[A-Z][a-z]+(?: [A-Z][a-z]+){1,3}\b(?= in )',
+        ]
+
+        has_hallucination = False
+        for pattern in hallucination_patterns:
+            matches = _re.findall(pattern, answer, _re.IGNORECASE)
+            for match in matches:
+                match_lower = match.lower().strip()
+                if match_lower not in known_text and len(match_lower) > 10:
+                    has_hallucination = True
+                    print(f"  [HALLUCINATION] Detected fabricated content: '{match.strip()}'")
+                    break
+            if has_hallucination:
+                break
+
+        # Also detect specific fake indicators
+        if not has_hallucination:
+            fake_indicators = [
+                "have you heard about", "such as the",
+                "like the upcoming", "don't miss",
+                "is set to be", "promises to bring",
+            ]
+            for indicator in fake_indicators:
+                if indicator in lower and indicator not in known_text:
+                    has_hallucination = True
+                    print(f"  [HALLUCINATION] Detected fabricated phrasing: '{indicator}'")
+                    break
+
+        if has_hallucination:
+            brand_config = BRAND_CONFIGS.get(brand, {})
+            website = brand_config.get("website", "https://www.tickets99.com")
+            return f"To explore all currently available events, visit {website} and browse by city, category, or date! We have concerts, comedy shows, theater, sports, and more across 7+ Indian cities."
+
+    # Trim to max 3 sentences to prevent rambling
+    sentences = _re.split(r'(?<=[.!?])\s+', answer)
+    if len(sentences) > 4:
+        answer = " ".join(sentences[:3])
+
+    return answer
+
+
 async def generate_response(
     brand: str,
     user_message: str,
@@ -218,7 +293,8 @@ async def generate_response(
         data = response.json()
         answer = data.get("message", {}).get("content", "").strip()
         if answer:
-            return answer
+            # Step 5: Post-process to catch hallucinations
+            return _clean_response(answer, brand, rag_context, intent)
         print("  [WARN] Ollama returned empty response, using fallback")
     except Exception as e:
         print(f"  [WARN] Ollama error: {type(e).__name__}: {e}")

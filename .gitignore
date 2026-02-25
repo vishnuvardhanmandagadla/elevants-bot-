@@ -19,6 +19,14 @@ backend/.env
 chroma_db/
 backend/chroma_db/
 
+# Lead data (contains user PII)
+leads.json
+backend/leads.json
+
+# Booking data (contains user PII)
+bookings.json
+backend/bookings.json
+
 # Node
 node_modules/
 
