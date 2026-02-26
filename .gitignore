@@ -44,3 +44,9 @@ nul
 .idea/
 *.swp
 *.swo
+
+# Android logs (contains real auth tokens)
+androidlogs.md
+
+# Claude Code session data
+.claude/
