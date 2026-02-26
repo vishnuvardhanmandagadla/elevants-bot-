@@ -1,6 +1,14 @@
 # Dual-Brand AI Chatbot (Tickets99 + Eventitans)
 
-A RAG-powered (Retrieval-Augmented Generation) dual-brand chatbot built with **FastAPI**, **Ollama**, **ChromaDB**, and **sentence-transformers**. Each brand has its own knowledge base, AI personality, system prompt, and embeddable frontend widget.
+A RAG-powered (Retrieval-Augmented Generation) dual-brand chatbot with **full end-to-end WhatsApp ticket booking**. Built with **FastAPI**, **Ollama**, **ChromaDB**, **MongoDB**, and **sentence-transformers**. Supports two brands, each with its own knowledge base, AI personality, and embeddable frontend widget.
+
+### Key Capabilities
+- **WhatsApp Booking** — Complete ticket booking via WhatsApp (browse → select → pay) using Tickets99 APIs
+- **Smart User Recognition** — MongoDB-cached user profiles, returning users greeted by name
+- **LLM-Powered Intent Detection** — 3-layer booking detection: keywords → intent classifier → LLM `[START_BOOKING]` tag
+- **RAG Chat** — Semantic search over FAQ knowledge base + LLM generation with hallucination detection
+- **Personalized Responses** — User profile (name, email, past bookings) injected into LLM context
+- **Graceful Degradation** — Works without MongoDB (falls back to API), without Ollama (falls back to FAQ matching)
 
 ---
 
@@ -261,14 +269,41 @@ python main.py
 
 ---
 
-#### `backend/whatsapp_handler.py` - WhatsApp Webhook
-**What it does:** Handles WhatsApp Business API webhook verification and incoming messages.
+#### `backend/whatsapp_handler.py` - WhatsApp Booking State Machine
+**What it does:** Full end-to-end WhatsApp ticket booking via Meta Cloud API.
 
 **Contains:**
-- `verify_webhook()` - Handles GET requests from WhatsApp to verify the webhook endpoint. Echoes back the challenge token.
-- `handle_message()` - Handles POST requests with incoming WhatsApp messages. Currently logs the message.
+- `verify_webhook()` / `handle_message()` — Webhook verification and incoming message processing
+- `_process_message()` — Routes to booking state machine or RAG chat, with 3-layer intent detection
+- `_lookup_user_by_phone()` — MongoDB-first user lookup with API fallback
+- `_start_booking()` / `_handle_booking_step()` — Full booking state machine (browse → select → date → slot → tickets → quantity → details → OTP → cart → confirm → payment)
+- Send helpers: `send_text()`, `send_buttons()`, `send_list()`, `send_image()`, `send_location()`
+- Status update filtering, message deduplication, typing indicators
 
-**Status:** Placeholder. Needs WhatsApp Business API credentials and send-message implementation to be fully functional.
+**Booking flow:** 10-step state machine matching the Tickets99 Android app. Returning users skip detail collection. Free tickets complete instantly; paid tickets get payment links.
+
+#### `backend/database.py` - MongoDB Connection Manager
+**What it does:** Async MongoDB connection using Motor driver with auto-indexing.
+
+**Contains:**
+- `init_db()` — Connect to MongoDB, create indexes (users.phone unique, bookings.phone, etc.)
+- `close_db()` — Graceful shutdown
+- `get_db()` — Returns database instance
+
+#### `backend/user_store.py` - User Profile CRUD
+**What it does:** MongoDB-backed user profiles with skip_registration API caching.
+
+**Contains:**
+- `identify_user()` — Main entry: check MongoDB first, call skip_registration API if not found, cache result
+- `upsert_from_api()` — Create/update user from API response
+- `add_booking()` — Save booking to both user's embedded array and standalone collection
+- `update_user_details()` — Update profile fields from booking flow
+- `build_profile_context()` — Build text block for LLM prompt injection (name, email, past bookings)
+
+#### `backend/tickets99_api.py` - Centralized Tickets99 API Client
+**What it does:** All 14+ Tickets99 API endpoints in one place.
+
+**Contains:** `fetch_events()`, `get_event_overview()`, `get_ticket_details()`, `get_recurring_dates()`, `skip_registration()`, `send_otp()`, `verify_otp()`, `get_auth_token()`, `save_cart()`, `get_cart_items_by_session()`, `get_payment_summary()`, `create_order()`, `create_order_with_payment_link()`, and helpers.
 
 ---
 
@@ -434,11 +469,14 @@ CHROMA_DB_PATH=./chroma_db              # Where ChromaDB stores data
 | Component | Technology | Purpose |
 |-----------|-----------|---------|
 | Server | FastAPI + Uvicorn | Async HTTP API |
-| LLM | Ollama (qwen2.5:1.5b, 1.5B params) | Natural language generation |
+| LLM | Ollama (phi3:mini) | Natural language generation |
 | Embeddings | sentence-transformers (all-MiniLM-L6-v2) | Text to 384-dim vectors |
 | Vector DB | ChromaDB | Semantic similarity search |
+| Database | MongoDB + Motor | User profiles, bookings, persistence |
 | Language Detection | langdetect | Multi-language support |
-| HTTP Client | httpx | Async Ollama API calls |
+| HTTP Client | httpx | Async API calls (Ollama, Tickets99, WhatsApp) |
+| WhatsApp | Meta Cloud API | WhatsApp Business messaging |
+| Tickets99 API | 14+ endpoints | Event listing, cart, checkout, payments |
 | Config | Pydantic Settings + .env | Environment-based config |
 | Frontend | Vanilla JS (IIFE widgets) | Embeddable chat widgets |
 
@@ -489,17 +527,38 @@ scripts\start.bat
 | POST | `/api/eventitans/chat` | Chat with Eventitans bot |
 | POST | `/api/leads` | Submit lead form (saved to leads.json) |
 | POST | `/api/clear` | Clear conversation session |
+| GET | `/api/bookings` | List all bookings (admin) |
 | GET | `/health` | Server + Ollama health check |
 | GET | `/demo` | Demo page with both widgets |
-| GET/POST | `/api/whatsapp/webhook` | WhatsApp webhook (placeholder) |
+| GET | `/api/whatsapp/webhook` | WhatsApp webhook verification |
+| POST | `/api/whatsapp/webhook` | WhatsApp incoming messages |
 
 ---
+
+## WhatsApp Booking Flow
+
+```
+User: "book tickets"
+  ↓
+[Event List] → select → [Date/Slot if recurring] → [Ticket Types] → [Quantity]
+  ↓
+[Returning user?] → Yes: Confirm prefilled details → OTP → Cart → Pay
+                  → No:  Collect name/email/phone → OTP → Cart → Pay
+  ↓
+[Free ticket] → Order complete, confirmation sent
+[Paid ticket] → Payment link sent via email/SMS
+```
+
+### 3-Layer Booking Intent Detection
+1. **Keywords** (instant): "book tickets", "ticket chahiye", "reserve a seat" → ~45 phrases
+2. **Attendee intent** (instant): "find event", "show me events", "want to attend"
+3. **LLM detection** (smart): "any concerts this weekend?", "looking for something fun" → LLM appends `[START_BOOKING]` tag
 
 ## Known Limitations
 
 | Limitation | Reason | Potential Fix |
 |-----------|--------|--------------|
-| Small model hallucination | qwen2.5:1.5b (1.5B params) sometimes invents fake events | Use larger model (7B+) or free cloud API (Groq, Gemini) |
-| No live event data | Bot knows FAQs only, not real-time listings | Connect to Tickets99 API |
-| In-memory sessions | Chat history lost on server restart | Use Redis or SQLite |
+| Small model hallucination | phi3:mini sometimes invents fake events | Use larger model (7B+) or cloud API |
+| In-memory sessions | Ephemeral booking state lost on restart | MongoDB stores user profiles, not session state |
 | Single server worker | ChromaDB file locking on Windows | Use client-server ChromaDB |
+| OTP via real SMS | Currently uses Tickets99's internal OTP | Integrate SMS gateway |

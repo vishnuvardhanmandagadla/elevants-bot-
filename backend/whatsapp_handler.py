@@ -7,6 +7,7 @@ Handles:
   - WhatsApp message sending (text, interactive list, buttons, image)
 """
 
+import asyncio
 import json
 import re
 import time
@@ -20,6 +21,8 @@ from conversation_manager import get_or_create_session, add_message
 from intent_classifier import classify_intent
 from rag_chain import generate_response
 import tickets99_api
+import user_store
+from user_store import build_profile_context
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -136,6 +139,27 @@ async def send_list(to: str, body: str, button_text: str, rows: list[dict]) -> b
     })
 
 
+async def send_list_sections(
+    to: str, body: str, button_text: str, sections: list[dict],
+) -> bool:
+    """Send an interactive list with multiple sections.
+    sections: [{"title": "Morning", "rows": [{"id": ..., "title": ..., "description": ...}]}]
+    """
+    return await _wa_send({
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "interactive",
+        "interactive": {
+            "type": "list",
+            "body": {"text": body},
+            "action": {
+                "button": button_text[:20],
+                "sections": sections[:10],
+            },
+        },
+    })
+
+
 async def send_image(to: str, image_url: str, caption: str = "") -> bool:
     """Send an image message (e.g. QR code)."""
     payload: dict = {
@@ -147,6 +171,39 @@ async def send_image(to: str, image_url: str, caption: str = "") -> bool:
     if caption:
         payload["image"]["caption"] = caption
     return await _wa_send(payload)
+
+
+async def send_location(to: str, lat: float, lon: float, name: str = "", address: str = "") -> bool:
+    """Send a location pin message."""
+    loc: dict = {"latitude": str(lat), "longitude": str(lon)}
+    if name:
+        loc["name"] = name
+    if address:
+        loc["address"] = address
+    return await _wa_send({
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "location",
+        "location": loc,
+    })
+
+
+async def _mark_read_and_typing(phone: str, message_id: str) -> None:
+    """Mark message as read + show typing indicator."""
+    if not settings.whatsapp_access_token or not settings.whatsapp_phone_number_id:
+        return
+    client = _get_wa_client()
+    headers = {"Authorization": f"Bearer {settings.whatsapp_access_token}"}
+    url = _wa_url()
+    try:
+        await client.post(url, json={
+            "messaging_product": "whatsapp",
+            "status": "read",
+            "message_id": message_id,
+            "typing_indicator": {"type": "text"},
+        }, headers=headers)
+    except Exception as e:
+        print(f"  [WA] mark_read_and_typing error: {e}")
 
 
 async def _wa_send(payload: dict) -> bool:
@@ -199,6 +256,11 @@ async def handle_message(body: dict) -> dict:
         entry = body.get("entry", [{}])[0]
         changes = entry.get("changes", [{}])[0]
         value = changes.get("value", {})
+
+        # Ignore status updates (delivered, read, sent) — these are NOT user messages
+        if value.get("statuses"):
+            return {"status": "status_update"}
+
         messages = value.get("messages", [])
 
         if not messages:
@@ -234,14 +296,23 @@ async def handle_message(body: dict) -> dict:
                 text = interactive.get("button_reply", {}).get("id", "")
 
         if not text:
-            await send_text(phone, "Sorry, I can only handle text messages right now.")
+            # Silently ignore non-text messages (images, stickers, reactions, etc.)
+            # Don't send a reply — it confuses users
             return {"status": "unsupported_type"}
 
         print(f"  [WA] From {phone}: {text}")
 
+        # Mark as read + show typing indicator
+        await _mark_read_and_typing(phone, msg_id)
+
         # Process and reply
         replies = await _process_message(phone, text)
-        for reply in replies:
+        for i, reply in enumerate(replies):
+            # Show typing before each message (natural feel)
+            if i > 0:
+                await _mark_read_and_typing(phone, msg_id)
+                await asyncio.sleep(0.8)
+
             if reply["type"] == "text":
                 await send_text(phone, reply["body"])
             elif reply["type"] == "buttons":
@@ -250,6 +321,15 @@ async def handle_message(body: dict) -> dict:
                 await send_list(phone, reply["body"], reply["button_text"], reply["rows"])
             elif reply["type"] == "image":
                 await send_image(phone, reply["url"], reply.get("caption", ""))
+            elif reply["type"] == "list_sections":
+                await send_list_sections(
+                    phone, reply["body"], reply["button_text"], reply["sections"])
+            elif reply["type"] == "location":
+                await send_location(
+                    phone,
+                    reply["latitude"], reply["longitude"],
+                    reply.get("name", ""), reply.get("address", ""),
+                )
 
         return {"status": "ok"}
 
@@ -263,34 +343,48 @@ async def handle_message(body: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 async def _lookup_user_by_phone(phone: str) -> dict | None:
-    """Look up a WhatsApp user via skipregistrationwithbizcard API.
+    """Look up a WhatsApp user — checks MongoDB first, then skip_registration API.
 
-    Sends only the mobile number, PhoneCode, and PhoneDialCode.
-    EventUniqueCode is left empty — the server resolves the user by phone alone.
-
-    Returns a profile dict if the user exists in the CRM, or None.
+    Returns a profile dict if the user exists, or None.
     """
-    stripped = _strip_country_code(phone)
+    # Try user_store (MongoDB → API → create minimal)
     try:
-        reg = await tickets99_api.skip_registration(stripped)  # EventUniqueCode=""
-        if not reg or reg.get("IsNewUser", True) or reg.get("StatusId") != 2:
-            return None
-        api_name = f"{(reg.get('Name') or '')} {(reg.get('lastname') or '')}".strip()
-        if not api_name:
-            return None
-        print(f"  [WA] Recognized user: {api_name} ({stripped})")
-        return {
-            "name": api_name,
-            "email": (reg.get("EmailId") or "").strip(),
-            "phone": (reg.get("Number") or stripped).strip(),
-            "company": (reg.get("CompanyName") or "").strip(),
-            "designation": (reg.get("JobTitle") or "").strip(),
-            "login_id": reg.get("LoginId", ""),
-            "company_contact_id": reg.get("CompanyContactId", ""),
-        }
-    except Exception as e:
-        print(f"  [WA] _lookup_user_by_phone error: {e}")
+        user = await user_store.identify_user(phone)
+        if user and user.get("name"):
+            print(f"  [WA] Recognized user: {user['name']} ({phone})")
+            return {
+                "name": user["name"],
+                "email": user.get("email", ""),
+                "phone": user.get("phone", _strip_country_code(phone)),
+                "company": user.get("company", ""),
+                "designation": user.get("designation", ""),
+                "login_id": user.get("login_id", ""),
+                "company_contact_id": user.get("company_contact_id", ""),
+            }
         return None
+    except Exception:
+        # MongoDB down — fall back to direct API call
+        stripped = _strip_country_code(phone)
+        try:
+            reg = await tickets99_api.skip_registration(stripped)
+            if not reg or reg.get("IsNewUser", True) or reg.get("StatusId") != 2:
+                return None
+            api_name = f"{(reg.get('Name') or '')} {(reg.get('lastname') or '')}".strip()
+            if not api_name:
+                return None
+            print(f"  [WA] Recognized user (API fallback): {api_name} ({stripped})")
+            return {
+                "name": api_name,
+                "email": (reg.get("EmailId") or "").strip(),
+                "phone": (reg.get("Number") or stripped).strip(),
+                "company": (reg.get("CompanyName") or "").strip(),
+                "designation": (reg.get("JobTitle") or "").strip(),
+                "login_id": reg.get("LoginId", ""),
+                "company_contact_id": reg.get("CompanyContactId", ""),
+            }
+        except Exception as e:
+            print(f"  [WA] _lookup_user_by_phone error: {e}")
+            return None
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +437,7 @@ async def _process_message(phone: str, text: str) -> list[dict]:
 
     # Check if user wants to start booking
     intent, _ = classify_intent(text)
-    if intent == "booking":
+    if intent in ("booking", "attendee"):
         replies = await _start_booking(session, phone)
         for r in replies:
             body = r.get("body", r.get("caption", ""))
@@ -351,8 +445,32 @@ async def _process_message(phone: str, text: str) -> list[dict]:
                 add_message(session_id, "assistant", body)
         return greeting_msg + replies
 
+    # Build user context for LLM personalization
+    user_context = ""
+    try:
+        db_user = await user_store.find_by_phone(phone)
+        if db_user:
+            user_context = build_profile_context(db_user)
+        await user_store.update_last_seen(phone)
+    except Exception:
+        pass  # MongoDB down — LLM works without personalization
+
     # General RAG response
-    reply = await generate_response(brand, text, session_id)
+    reply = await generate_response(brand, text, session_id, user_context=user_context)
+
+    # LLM detected indirect booking intent — strip tag and start booking flow
+    if "[START_BOOKING]" in reply:
+        clean_reply = reply.replace("[START_BOOKING]", "").strip()
+        if clean_reply:
+            add_message(session_id, "assistant", clean_reply)
+            greeting_msg.append({"type": "text", "body": clean_reply})
+        replies = await _start_booking(session, phone)
+        for r in replies:
+            body = r.get("body", r.get("caption", ""))
+            if body:
+                add_message(session_id, "assistant", body)
+        return greeting_msg + replies
+
     add_message(session_id, "assistant", reply)
     return greeting_msg + [{"type": "text", "body": reply}]
 
@@ -385,8 +503,12 @@ async def _start_booking(session: dict, phone: str) -> list[dict]:
         "is_recurring": False,
         "recurring_dates": [],
         "selected_date_idx": None,
+        "selected_date": "",
+        "date_page": 0,
+        "slot_page": 0,
         "selected_slot": None,
-        "sub_event_id": "0",
+        "sub_event_id": "0",              # numeric SubEventId (for ticket details API)
+        "encrypted_sub_event_id": "0",    # EncryptedSubEventId (for cart/checkout APIs)
         "ticket_types": [],
         "selected_ticket": None,
         "num_tickets": 1,
@@ -429,8 +551,76 @@ def _build_event_list(events: list[dict], page: int) -> list[dict]:
     body = f"Here are available events ({start+1}-{end} of {len(events)})."
     if end < len(events):
         body += '\nType "more" to see the next page.'
+    body += '\nType "cancel" to exit.'
 
     return [{"type": "list", "body": body, "button_text": "View Events", "rows": rows}]
+
+
+# ---------------------------------------------------------------------------
+# Booking flow — Back navigation
+# ---------------------------------------------------------------------------
+
+async def _go_back(state: dict) -> list[dict]:
+    """Navigate one step back in the booking flow. Returns messages for the previous step."""
+    step = state["step"]
+
+    if step == "select_event":
+        return [{"type": "text", "body": "You're already at the first step. Type *cancel* to exit."}]
+
+    if step == "select_date":
+        state["step"] = "select_event"
+        state["selected_event"] = None
+        state["event_overview"] = None
+        state["is_recurring"] = False
+        state["recurring_dates"] = []
+        return _build_event_list(state["events"], state["page"])
+
+    if step == "select_slot":
+        state["step"] = "select_date"
+        state["selected_date_idx"] = None
+        state["selected_date"] = ""
+        state["selected_slot"] = None
+        name = state["selected_event"].get("EventName", "this event")
+        return _build_date_selection(name, state["recurring_dates"], state.get("date_page", 0))
+
+    if step == "select_tickets":
+        if state["is_recurring"]:
+            # Go back to slot selection (or date if single slot)
+            date_entry = state["recurring_dates"][state["selected_date_idx"]]
+            slots = date_entry.get("slots", [])
+            if len(slots) > 1:
+                state["step"] = "select_slot"
+                state["slot_page"] = 0
+                return _build_slot_selection(state["selected_date"], slots, page=0)
+            else:
+                state["step"] = "select_date"
+                name = state["selected_event"].get("EventName", "this event")
+                return _build_date_selection(name, state["recurring_dates"], state.get("date_page", 0))
+        else:
+            # Non-recurring — back to event selection
+            state["step"] = "select_event"
+            state["selected_event"] = None
+            state["event_overview"] = None
+            return _build_event_list(state["events"], state["page"])
+
+    if step == "ask_quantity":
+        state["step"] = "select_tickets"
+        state["selected_ticket"] = None
+        return _build_ticket_list(state)
+
+    if step == "collect_details":
+        fi = state.get("field_index", 0)
+        if fi > 0:
+            state["field_index"] = fi - 1
+            fields = CATEGORY_FIELDS.get(state["category"], CATEGORY_FIELDS[DEFAULT_CATEGORY])
+            hint = '\n\n_(Type "back" to go back)_'
+            return [{"type": "text", "body": fields[fi - 1]["prompt"] + hint}]
+        else:
+            # Back to quantity
+            state["step"] = "ask_quantity"
+            return _build_quantity_prompt(state)
+
+    return [{"type": "text", "body": "Can't go back from this step. Type *cancel* to exit."}]
 
 
 # ---------------------------------------------------------------------------
@@ -443,6 +633,10 @@ async def _handle_booking_step(session: dict, phone: str, text: str) -> list[dic
     step = state["step"]
     lower = text.lower().strip()
 
+    # Universal "back" keyword — before dispatching to step handler
+    if lower == "back":
+        return await _go_back(state)
+
     if step == "select_event":
         return await _step_select_event(state, text, lower)
     elif step == "select_date":
@@ -454,7 +648,7 @@ async def _handle_booking_step(session: dict, phone: str, text: str) -> list[dic
     elif step == "ask_quantity":
         return await _step_ask_quantity(state, text, lower)
     elif step == "confirm_details":
-        return _step_confirm_details(state, text, lower)
+        return await _step_confirm_details(state, text, lower)
     elif step == "collect_details":
         return _step_collect_details(state, text)
     elif step == "send_otp":
@@ -524,6 +718,13 @@ async def _step_select_event(state: dict, text: str, lower: str) -> list[dict]:
                         "body": f"Hey {first}! Good to see you again. "
                                 f"Let's get you booked for *{event.get('EventName', '')}*."}]
                     print(f"  [WA] Recognized {first} for event {unique_code}")
+
+                    # Cache event-specific data in MongoDB
+                    try:
+                        full_phone = f"91{stripped_phone}" if not stripped_phone.startswith("91") else stripped_phone
+                        await user_store.upsert_from_api(full_phone, reg)
+                    except Exception:
+                        pass
         except Exception as e:
             print(f"  [WA] skip_registration at event select: {e}")
 
@@ -542,13 +743,14 @@ async def _step_select_event(state: dict, text: str, lower: str) -> list[dict]:
     name = event.get("EventName", "this event")
 
     if state["is_recurring"]:
-        # Fetch recurring dates
-        dates = await tickets99_api.get_recurring_dates(enc_id, token, login_id)
-        state["recurring_dates"] = dates
+        # Fetch recurring dates (flat array) and group by EventDate
+        raw_slots = await tickets99_api.get_recurring_dates(enc_id, token, login_id)
+        grouped = _group_slots_by_date(raw_slots)
+        state["recurring_dates"] = grouped  # [{date, slots: [...]}, ...]
 
-        if dates:
+        if grouped:
             state["step"] = "select_date"
-            return recognized_greeting + _build_date_selection(name, dates)
+            return recognized_greeting + _build_date_selection(name, grouped)
         # No dates returned — fall through to tickets
 
     # Non-recurring or no dates — go to ticket selection
@@ -556,31 +758,51 @@ async def _step_select_event(state: dict, text: str, lower: str) -> list[dict]:
     return recognized_greeting + ticket_msgs
 
 
-def _build_date_selection(event_name: str, dates: list[dict]) -> list[dict]:
-    """Show available dates as buttons (max 3) or text list."""
-    body = f"*{event_name}*\nThis event has multiple dates.\n\nWhich date works for you?"
+def _group_slots_by_date(flat_slots: list[dict]) -> list[dict]:
+    """Group a flat array of slot dicts into [{date, slots: [...]}].
 
-    # Extract unique dates
-    date_labels = []
-    for d in dates[:10]:
-        date_str = d.get("EventDate", d.get("SubEventName", ""))
-        start = d.get("StartTime", "")
-        if date_str:
-            label = date_str.split("T")[0] if "T" in date_str else date_str
-            if start:
-                label += f" | {start}"
-            date_labels.append(label)
+    API returns: [{ScheduleId, SubEventId, EventDate, StartTime, EndTime, EncryptedSubEventId}, ...]
+    We group by EventDate and return: [{date: "26 Feb 2026", slots: [slot1, slot2, ...]}, ...]
+    """
+    from collections import OrderedDict
+    grouped: OrderedDict[str, list[dict]] = OrderedDict()
+    for slot in flat_slots:
+        date_key = slot.get("EventDate", "")
+        if date_key:
+            grouped.setdefault(date_key, []).append(slot)
+    return [{"date": date, "slots": slots} for date, slots in grouped.items()]
 
-    if len(date_labels) <= 3:
-        buttons = [{"id": f"date_{i}", "title": label[:20]} for i, label in enumerate(date_labels)]
-        return [{"type": "buttons", "body": body, "buttons": buttons}]
 
-    # More than 3 — show as text list
-    lines = [body, ""]
-    for i, label in enumerate(date_labels):
-        lines.append(f"{i+1}. {label}")
-    lines.append("\nReply with the number.")
-    return [{"type": "text", "body": "\n".join(lines)}]
+def _build_date_selection(event_name: str, dates: list[dict], page: int = 0) -> list[dict]:
+    """Show available dates as a WhatsApp interactive list with pagination.
+
+    `dates` is the grouped list: [{date: "26 Feb 2026", slots: [...]}, ...]
+    Each page shows up to PAGE_SIZE (10) dates.
+    """
+    total = len(dates)
+    start = page * PAGE_SIZE
+    end = min(start + PAGE_SIZE, total)
+    page_dates = dates[start:end]
+
+    body = (
+        f"📅 *{event_name}*\n"
+        f"This event has multiple dates.\n\n"
+        f"Select a date ({start+1}-{end} of {total}):"
+    )
+    if end < total:
+        body += '\nType "more" for more dates.'
+    body += '\nType "back" to go back.'
+
+    rows = []
+    for i, d in enumerate(page_dates, start=start):
+        slot_count = len(d["slots"])
+        rows.append({
+            "id": f"date_{i}",
+            "title": d["date"][:24],
+            "description": f"{slot_count} time slot{'s' if slot_count != 1 else ''} available",
+        })
+
+    return [{"type": "list", "body": body, "button_text": "View Dates", "rows": rows}]
 
 
 # ---------------------------------------------------------------------------
@@ -588,29 +810,41 @@ def _build_date_selection(event_name: str, dates: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 async def _step_select_date(state: dict, text: str, lower: str) -> list[dict]:
-    dates = state["recurring_dates"]
-    idx = _parse_index(text, len(dates))
+    grouped_dates = state["recurring_dates"]  # [{date, slots: [...]}, ...]
+
+    # Pagination
+    if lower == "more":
+        state["date_page"] = state.get("date_page", 0) + 1
+        max_page = (len(grouped_dates) - 1) // PAGE_SIZE
+        if state["date_page"] > max_page:
+            state["date_page"] = max_page
+        name = state["selected_event"].get("EventName", "this event")
+        return _build_date_selection(name, grouped_dates, state["date_page"])
+
+    idx = _parse_index(text, len(grouped_dates))
     if idx is None:
-        return [{"type": "text", "body": f"Please pick a number between 1 and {len(dates)}."}]
+        return [{"type": "text", "body":
+            f"Please pick a date (1-{len(grouped_dates)}) or type \"more\" for more dates."}]
 
-    selected = dates[idx]
+    selected = grouped_dates[idx]
     state["selected_date_idx"] = idx
-    sub_events = selected.get("SubEvents", [])
+    state["selected_date"] = selected["date"]
+    slots = selected.get("slots", [])
 
-    # If there are multiple timeslots, ask
-    if len(sub_events) > 1:
+    # If there are multiple timeslots for this date, ask
+    if len(slots) > 1:
         state["step"] = "select_slot"
-        return _build_slot_selection(sub_events)
+        state["slot_page"] = 0
+        return _build_slot_selection(selected["date"], slots, page=0)
 
-    # Single slot or no sub-events — use first
-    if sub_events:
-        slot = sub_events[0]
-        state["selected_slot"] = slot
-        state["sub_event_id"] = slot.get("EncryptedSubEventId", "0")
+    # Single slot — use it directly
+    if slots:
+        _set_slot(state, slots[0])
     else:
-        state["sub_event_id"] = selected.get("EncryptedSubEventId", "0")
+        state["sub_event_id"] = "0"
+        state["encrypted_sub_event_id"] = "0"
 
-    # Fetch tickets
+    # Fetch tickets (pass NUMERIC sub_event_id for ticket details API)
     enc_id = state["selected_event"].get("EncryptEventId", "")
     token = settings.events_api_token
     login_id = settings.events_api_user_id
@@ -618,25 +852,73 @@ async def _step_select_date(state: dict, text: str, lower: str) -> list[dict]:
     return await _fetch_and_show_tickets(state, enc_id, token, login_id, name)
 
 
-def _build_slot_selection(sub_events: list[dict]) -> list[dict]:
-    body = "Available time slots:\n"
-    labels = []
-    for s in sub_events[:10]:
-        start = s.get("StartTime", "")
-        end = s.get("EndTime", "")
-        name = s.get("SubEventName", "")
-        label = f"{start} - {end}" if start else name
-        labels.append(label)
+def _classify_slot_period(start_time: str) -> str:
+    """Classify a slot's start time into Morning/Afternoon/Evening."""
+    t = start_time.strip().upper()
+    # Parse hour from "3:00 AM", "12:30 PM" etc.
+    try:
+        parts = t.replace(":", " ").split()
+        hour = int(parts[0])
+        ampm = parts[-1]
+        if ampm == "PM" and hour != 12:
+            hour += 12
+        elif ampm == "AM" and hour == 12:
+            hour = 0
+    except (ValueError, IndexError):
+        return "🕐 Other"
+    if hour < 12:
+        return "🌅 Morning"
+    elif hour < 17:
+        return "🌞 Afternoon"
+    else:
+        return "🌆 Evening"
 
-    if len(labels) <= 3:
-        buttons = [{"id": f"slot_{i}", "title": label[:20]} for i, label in enumerate(labels)]
-        return [{"type": "buttons", "body": body, "buttons": buttons}]
 
-    lines = [body]
-    for i, label in enumerate(labels):
-        lines.append(f"{i+1}. {label}")
-    lines.append("\nReply with the number.")
-    return [{"type": "text", "body": "\n".join(lines)}]
+def _build_slot_selection(date_str: str, slots: list[dict], page: int = 0) -> list[dict]:
+    """Show time slots as interactive list with pagination.
+
+    WhatsApp lists allow max 10 rows total across all sections.
+    We paginate in groups of PAGE_SIZE (10) and group by period within each page.
+    """
+    total = len(slots)
+    start = page * PAGE_SIZE
+    end = min(start + PAGE_SIZE, total)
+    page_slots = slots[start:end]
+
+    body = (
+        f"📅 *{date_str}*\n\n"
+        f"⏰ Select a time slot ({start+1}-{end} of {total}):"
+    )
+    if end < total:
+        body += '\nType "more" for more slots.'
+    body += '\nType "back" to go back.'
+
+    # Group this page's slots by period for sections
+    from collections import OrderedDict
+    sections: OrderedDict[str, list[dict]] = OrderedDict()
+    for i, s in enumerate(page_slots, start=start):
+        st = s.get("StartTime", "")
+        et = s.get("EndTime", "")
+        period = _classify_slot_period(st)
+        label = f"{st} - {et}" if st else f"Slot {i+1}"
+        sections.setdefault(period, []).append({
+            "id": f"slot_{i}",
+            "title": label[:24],
+            "description": "",
+        })
+
+    wa_sections = [{"title": name[:24], "rows": rows}
+                   for name, rows in sections.items()]
+
+    return [{"type": "list_sections", "body": body, "button_text": "View Slots",
+             "sections": wa_sections}]
+
+
+def _set_slot(state: dict, slot: dict) -> None:
+    """Store selected slot with both numeric and encrypted SubEventId."""
+    state["selected_slot"] = slot
+    state["sub_event_id"] = str(slot.get("SubEventId", "0"))
+    state["encrypted_sub_event_id"] = slot.get("EncryptedSubEventId", "0")
 
 
 # ---------------------------------------------------------------------------
@@ -645,14 +927,22 @@ def _build_slot_selection(sub_events: list[dict]) -> list[dict]:
 
 async def _step_select_slot(state: dict, text: str, lower: str) -> list[dict]:
     date_entry = state["recurring_dates"][state["selected_date_idx"]]
-    sub_events = date_entry.get("SubEvents", [])
-    idx = _parse_index(text, len(sub_events))
-    if idx is None:
-        return [{"type": "text", "body": f"Please pick a number between 1 and {len(sub_events)}."}]
+    slots = date_entry.get("slots", [])
 
-    slot = sub_events[idx]
-    state["selected_slot"] = slot
-    state["sub_event_id"] = slot.get("EncryptedSubEventId", "0")
+    # Pagination
+    if lower == "more":
+        state["slot_page"] = state.get("slot_page", 0) + 1
+        max_page = (len(slots) - 1) // PAGE_SIZE
+        if state["slot_page"] > max_page:
+            state["slot_page"] = max_page
+        return _build_slot_selection(state["selected_date"], slots, state["slot_page"])
+
+    idx = _parse_index(text, len(slots))
+    if idx is None:
+        return [{"type": "text", "body":
+            f"Please pick a time slot (1-{len(slots)}) or type \"more\" for more slots."}]
+
+    _set_slot(state, slots[idx])
 
     enc_id = state["selected_event"].get("EncryptEventId", "")
     token = settings.events_api_token
@@ -699,20 +989,54 @@ async def _fetch_and_show_tickets(
     state["ticket_types"] = tickets
     state["step"] = "select_tickets"
 
-    lines = [f"Tickets for *{event_name}*:\n"]
+    return _build_ticket_list(state)
+
+
+def _build_ticket_list(state: dict) -> list[dict]:
+    """Build a WhatsApp interactive list of ticket types."""
+    tickets = state["ticket_types"]
+    event_name = state["selected_event"].get("EventName", "this event")
+
+    # Build header — include date/slot for recurring events
+    header = f"🎫 Tickets for *{event_name}*"
+    if state.get("selected_date"):
+        header += f"\n📅 {state['selected_date']}"
+        slot = state.get("selected_slot")
+        if slot:
+            header += f" | ⏰ {slot.get('StartTime', '')} - {slot.get('EndTime', '')}"
+
+    body = header + "\n\nSelect a ticket type:"
+    if len(tickets) > 10:
+        body += '\nType "more" for more options.'
+    body += '\nType "back" to go back.'
+
+    rows = []
     for i, t in enumerate(tickets[:10]):
         name = t.get("TicketName", "Ticket")
         price = t.get("TicketPrice", 0)
         avail = t.get("AvailableQuantity", "?")
-        max_qty = t.get("MaximumTicketsPerOrder", MAX_TICKETS)
         cur = tickets99_api.currency_symbol(state["selected_event"])
-        line = f"{i+1}. {name} — {cur}{price:,.0f}"
+        desc = f"{cur}{price:,.0f}"
         if avail != "?":
-            line += f" ({avail} left)"
-        lines.append(line)
+            desc += f" · {avail} left"
+        rows.append({
+            "id": f"tkt_{i}",
+            "title": name[:24],
+            "description": desc[:72],
+        })
 
-    lines.append("\nReply with the ticket number (e.g. \"1\")")
-    return [{"type": "text", "body": "\n".join(lines)}]
+    return [{"type": "list", "body": body, "button_text": "View Tickets", "rows": rows}]
+
+
+def _build_quantity_prompt(state: dict) -> list[dict]:
+    """Ask user to type the number of tickets."""
+    ticket = state["selected_ticket"]
+    max_qty = min(ticket.get("MaximumTicketsPerOrder", MAX_TICKETS), MAX_TICKETS)
+    name = ticket.get("TicketName", "Ticket")
+
+    body = f"*{name}*\nHow many tickets? (1-{max_qty})"
+
+    return [{"type": "text", "body": body}]
 
 
 # ---------------------------------------------------------------------------
@@ -721,17 +1045,25 @@ async def _fetch_and_show_tickets(
 
 async def _step_select_tickets(state: dict, text: str, lower: str) -> list[dict]:
     tickets = state["ticket_types"]
-    idx = _parse_index(text, len(tickets))
+
+    # Parse interactive list selection (tkt_N) or plain number
+    idx = _parse_ticket_selection(text, len(tickets))
     if idx is None:
-        return [{"type": "text", "body": f"Please enter a number between 1 and {len(tickets)}."}]
+        return [{"type": "text", "body": "Please select a ticket from the list."}]
 
     ticket = tickets[idx]
     state["selected_ticket"] = ticket
-    state["step"] = "ask_quantity"
     max_qty = min(ticket.get("MaximumTicketsPerOrder", MAX_TICKETS), MAX_TICKETS)
-    name = ticket.get("TicketName", "Ticket")
 
-    return [{"type": "text", "body": f"*{name}*\nHow many tickets? (1-{max_qty})"}]
+    if max_qty == 1:
+        # Only 1 allowed — skip quantity step, auto-advance
+        state["num_tickets"] = 1
+        # Feed "1" into ask_quantity to trigger the normal flow (details/confirm)
+        state["step"] = "ask_quantity"
+        return await _step_ask_quantity(state, "1", "1")
+
+    state["step"] = "ask_quantity"
+    return _build_quantity_prompt(state)
 
 
 # ---------------------------------------------------------------------------
@@ -739,18 +1071,18 @@ async def _step_select_tickets(state: dict, text: str, lower: str) -> list[dict]
 # ---------------------------------------------------------------------------
 
 async def _step_ask_quantity(state: dict, text: str, lower: str) -> list[dict]:
-    try:
-        num = int(text.strip())
-    except ValueError:
-        return [{"type": "text", "body": f"Please enter a number between 1 and {MAX_TICKETS}."}]
-
     max_qty = min(
         state["selected_ticket"].get("MaximumTicketsPerOrder", MAX_TICKETS),
         MAX_TICKETS,
     )
-    if num < 1 or num > max_qty:
-        return [{"type": "text", "body": f"Please choose between 1 and {max_qty} tickets."}]
 
+    try:
+        num = int(text.strip())
+    except ValueError:
+        return [{"type": "text", "body": f"Please type a number between 1 and {max_qty}."}]
+
+    if num < 1 or num > max_qty:
+        return [{"type": "text", "body": f"Please choose between 1 and {max_qty}."}]
     state["num_tickets"] = num
 
     category = (state["selected_event"].get("OptionViewType") or DEFAULT_CATEGORY).lower()
@@ -797,19 +1129,28 @@ async def _step_ask_quantity(state: dict, text: str, lower: str) -> list[dict]:
     if category != "regular":
         intro = f"Since this is a {category.capitalize()} event, I'll need a few details.\n"
 
-    return [{"type": "text", "body": f"{intro}{fields[0]['prompt']}"}]
+    hint = '\n\n_(Type "back" to go back)_'
+    return [{"type": "text", "body": f"{intro}{fields[0]['prompt']}{hint}"}]
 
 
 # ---------------------------------------------------------------------------
 # Step: Confirm Details (returning user)
 # ---------------------------------------------------------------------------
 
-def _step_confirm_details(state: dict, text: str, lower: str) -> list[dict]:
+async def _step_confirm_details(state: dict, text: str, lower: str) -> list[dict]:
     """Handle response to prefilled details confirmation."""
     if lower in ("yes", "confirm_yes", "yes, continue", "correct", "ok", "y"):
         # Accept prefilled details — proceed to OTP
         state["step"] = "send_otp"
         phone = state["user_phone"]
+
+        # Persist confirmed details to MongoDB
+        try:
+            full_phone = f"91{phone}" if not phone.startswith("91") else phone
+            await user_store.update_user_details(full_phone, state.get("details", {}))
+        except Exception:
+            pass
+
         return [{"type": "buttons",
                  "body": f"Great! I'll send an OTP to +91 {phone} for verification.",
                  "buttons": [
@@ -823,8 +1164,9 @@ def _step_confirm_details(state: dict, text: str, lower: str) -> list[dict]:
         state["step"] = "collect_details"
         state["field_index"] = 0
         fields = CATEGORY_FIELDS.get(state["category"], CATEGORY_FIELDS[DEFAULT_CATEGORY])
+        hint = '\n\n_(Type "back" to go back)_'
         return [{"type": "text", "body":
-            f"No problem, let's fill in your details.\n{fields[0]['prompt']}"}]
+            f"No problem, let's fill in your details.\n{fields[0]['prompt']}{hint}"}]
 
     # Unrecognized — re-prompt
     return [{"type": "buttons",
@@ -844,6 +1186,8 @@ def _step_collect_details(state: dict, text: str) -> list[dict]:
     fi = state["field_index"]
     current = fields[fi]
 
+    # Note: "back" is handled globally in _handle_booking_step → _go_back()
+
     # Validate
     val = text.strip()
     if not val:
@@ -860,7 +1204,8 @@ def _step_collect_details(state: dict, text: str) -> list[dict]:
     state["field_index"] = fi
 
     if fi < len(fields):
-        return [{"type": "text", "body": fields[fi]["prompt"]}]
+        hint = '\n\n_(Type "back" to go back)_'
+        return [{"type": "text", "body": fields[fi]["prompt"] + hint}]
 
     # All fields collected — move to OTP
     state["step"] = "send_otp"
@@ -989,7 +1334,7 @@ async def _step_create_cart(state: dict, session: dict | None, phone: str) -> li
         login_id=login_id,
         company_id=company_id,
         event_id=enc_id,
-        sub_event_id=state.get("sub_event_id", "0"),
+        sub_event_id=state.get("encrypted_sub_event_id", state.get("sub_event_id", "0")),
         cart_items=cart_items,
     )
 
@@ -1021,8 +1366,15 @@ def _build_summary(state: dict) -> list[dict]:
         "*Booking Summary*",
         "─" * 25,
         f"Event: {event.get('EventName', '')}",
-        f"Date: {event.get('FromDate', '')}",
     ]
+    # For recurring events, show selected date + slot
+    if state.get("selected_date"):
+        lines.append(f"📅 Date: {state['selected_date']}")
+        slot = state.get("selected_slot")
+        if slot:
+            lines.append(f"⏰ Time: {slot.get('StartTime', '')} - {slot.get('EndTime', '')}")
+    else:
+        lines.append(f"Date: {event.get('FromDate', '')}")
     if ticket:
         tname = ticket.get("TicketName", "Ticket")
         if total > 0:
@@ -1052,6 +1404,74 @@ def _build_summary(state: dict) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Event details helpers (for confirmation messages)
+# ---------------------------------------------------------------------------
+
+def _strip_html(html: str) -> str:
+    """Remove HTML tags for WhatsApp plain text."""
+    if not html:
+        return ""
+    clean = re.sub(r"<[^>]+>", "", html)
+    clean = clean.replace("&nbsp;", " ").replace("&amp;", "&")
+    return clean.strip()
+
+
+async def _fetch_event_overview(state: dict) -> dict:
+    """Fetch event overview, reusing cached version if available."""
+    overview = state.get("event_overview")
+    if overview:
+        return overview
+    event = state["selected_event"]
+    enc_id = event.get("EncryptEventId", event.get("EventId", ""))
+    token = state.get("user_token") or settings.events_api_token
+    login_id = state.get("user_login_id") or settings.events_api_user_id
+    overview = await tickets99_api.get_event_overview(enc_id, token, login_id)
+    return overview or {}
+
+
+def _build_event_details_block(overview: dict) -> tuple[str, list[dict]]:
+    """Build event details text block + location pin reply from overview data.
+
+    Returns (text_block, extra_replies) where extra_replies may contain a
+    location pin dict. Kept minimal — location pin is sent separately.
+    """
+    if not overview:
+        return "", []
+
+    lines = []
+
+    # Date
+    date_str = overview.get("eventstartdate", "")
+    if date_str:
+        lines.append(f"📅 {date_str}")
+
+    # Location name only (maps link sent as separate location pin)
+    location = overview.get("eventlocation", "")
+    if location:
+        lines.append(f"📍 {location}")
+
+    text_block = "\n".join(lines)
+
+    # Location pin as separate message
+    extra_replies: list[dict] = []
+    lat = overview.get("latitude", "")
+    lon = overview.get("longitude", "")
+    if lat and lon:
+        try:
+            extra_replies.append({
+                "type": "location",
+                "latitude": float(lat),
+                "longitude": float(lon),
+                "name": overview.get("eventname", ""),
+                "address": location,
+            })
+        except (ValueError, TypeError):
+            pass
+
+    return text_block, extra_replies
+
+
+# ---------------------------------------------------------------------------
 # Step: Confirm → Send checkout URL
 # ---------------------------------------------------------------------------
 
@@ -1070,7 +1490,8 @@ async def _step_confirm(state: dict, session: dict, phone: str, lower: str) -> l
     login_id = state["user_login_id"] or settings.events_api_user_id
     company_id = state["user_company_id"] or ""
     cart_session = state.get("cart_session_id", "")
-    sub_event_id = state.get("sub_event_id", "0")
+    # Use encrypted sub_event_id for cart/checkout APIs
+    sub_event_id = state.get("encrypted_sub_event_id", state.get("sub_event_id", "0"))
     details = state["details"]
     email = details.get("email", "")
 
@@ -1130,7 +1551,7 @@ async def _step_confirm(state: dict, session: dict, phone: str, lower: str) -> l
         # Order creation failed — fall back to checkout URL
         print(f"  [WA] Order creation failed: {order_result.get('statusmessage', 'Unknown')}")
         checkout_url = state.get("checkout_url", "") or tickets99_api.build_booking_url(event)
-        _save_booking(state, phone)
+        await _save_booking(state, phone)
         session.pop("wa_booking", None)
         return [{"type": "text", "body":
             f"Complete your booking here:\n{checkout_url}\n\n"
@@ -1141,7 +1562,12 @@ async def _step_confirm(state: dict, session: dict, phone: str, lower: str) -> l
     is_order_generated = order_result.get("isordergenerated", False)
     is_payment_collected = order_result.get("ispaymentcollected", False)
 
-    _save_booking(state, phone, order_id=order_id)
+    await _save_booking(state, phone, order_id=order_id)
+
+    # Fetch event overview for details in confirmation message
+    overview = await _fetch_event_overview(state)
+    event_details_block, location_replies = _build_event_details_block(overview)
+
     session.pop("wa_booking", None)
 
     # --- Free ticket: order complete! ---
@@ -1149,36 +1575,140 @@ async def _step_confirm(state: dict, session: dict, phone: str, lower: str) -> l
     if is_order_generated and is_payment_collected and total_to_pay == 0:
         ticket_name = state.get("selected_ticket", {}).get("TicketName", "Ticket")
         num = state["num_tickets"]
-        greeting = f"Congratulations {user_first}! " if user_first else ""
-        msg = (
-            f"{greeting}Booking confirmed! 🎉\n\n"
-            f"*{event.get('EventName', '')}*\n"
-            f"Ticket: {ticket_name} x {num}\n"
-            f"Order ID: {order_id}\n"
-            f"Name: {details.get('name', '')}\n"
-        )
+        greeting = f"{user_first}, your" if user_first else "Your"
+
+        lines = [
+            f"🎉 *Booking Confirmed!*",
+            f"",
+            f"{greeting} booking is all set.",
+            f"",
+            f"*{event.get('EventName', '')}*",
+            f"🎫 {ticket_name} × {num}",
+        ]
+        if event_details_block:
+            lines.append(event_details_block)
+        lines += [
+            f"",
+            f"🆔 Order: {order_id}",
+        ]
         if email:
-            msg += f"\nConfirmation sent to {email}."
-        msg += "\n\nEnjoy the event!"
-        return [{"type": "text", "body": msg}]
+            lines.append(f"📩 Confirmation sent to {email}")
+        lines += [
+            f"",
+            f"See you there! 🙌",
+        ]
 
-    # --- Paid ticket: send checkout URL for payment ---
-    checkout_url = state.get("checkout_url", "") or tickets99_api.build_booking_url(event)
-    razorpay_order_id = order_result.get("razorpay_orderid", "")
+        msg = "\n".join(lines)
+        return [{"type": "text", "body": msg}] + location_replies
+
+    # --- Paid ticket: try payment link API, fall back to checkout URL ---
     cur = tickets99_api.currency_symbol(event)
-    greeting = f"{user_first}, your " if user_first else ""
 
-    msg = (
-        f"{greeting}Order created! 🎫\n\n"
-        f"*{event.get('EventName', '')}*\n"
-        f"Order ID: {order_id}\n"
-        f"Amount: {cur}{total_to_pay:,.0f}\n\n"
-        f"Complete your payment here:\n{checkout_url}\n\n"
-        f"⏱ This link expires in 10 minutes."
+    # Try the single-API payment link (addcontactaseventattendeetickectcheckin)
+    ticket = state.get("selected_ticket", {})
+    plink_result = await tickets99_api.create_order_with_payment_link(
+        token=token,
+        event_id=enc_id,
+        first_name=first_name,
+        last_name=last_name,
+        email=email,
+        phone=user_phone,
+        cart_items=[{
+            "item_id": ticket.get("TicketId", ticket.get("ItemId", 0)),
+            "item_type": 2,
+            "item_name": ticket.get("TicketName", "Ticket"),
+            "price": float(ticket.get("Price", ticket.get("TicketPrice", 0))),
+            "quantity": state["num_tickets"],
+        }],
+        total_amount=float(total_to_pay),
+        sub_event_id=sub_event_id,
+        company_name=details.get("company", ""),
+        job_title=details.get("designation", ""),
     )
+
+    if plink_result and plink_result.get("StatusId") == 1:
+        # Payment link created successfully
+        plink_order_id = plink_result.get("OrderId", order_id)
+        qr_image = plink_result.get("QRImage", "")
+        attendee_id = plink_result.get("UniqueAttendeeId", "")
+        plink_amount = plink_result.get("totalcartamount", total_to_pay)
+        greeting = f"{user_first}, your" if user_first else "Your"
+
+        lines = [
+            f"🎫 *Booking Created!*",
+            f"",
+            f"{greeting} booking is ready for payment.",
+            f"",
+            f"*{event.get('EventName', '')}*",
+            f"💰 Amount: {cur}{plink_amount:,.2f}",
+        ]
+        if event_details_block:
+            lines.append(event_details_block)
+        lines += [
+            f"",
+            f"🆔 Order: {plink_order_id}",
+        ]
+        if attendee_id:
+            lines.append(f"🎟 Attendee: {attendee_id}")
+        lines += [
+            f"",
+            f"📩 Payment link sent to:",
+        ]
+        if email:
+            lines.append(f"  • {email}")
+        if user_phone:
+            lines.append(f"  • +91 {user_phone}")
+        lines += [
+            f"",
+            f"Complete payment to receive your ticket & QR code.",
+        ]
+
+        msg = "\n".join(lines)
+        replies: list[dict] = [{"type": "text", "body": msg}]
+
+        # Send QR code image if available
+        if qr_image:
+            replies.append({
+                "type": "image",
+                "url": qr_image,
+                "caption": f"QR Code — {plink_order_id}",
+            })
+
+        replies += location_replies
+        return replies
+
+    # Payment link API failed — fall back to checkout URL
+    print(f"  [WA] Payment link API failed, falling back to checkout URL. "
+          f"StatusId={plink_result.get('StatusId')}, "
+          f"StatusMessage={plink_result.get('StatusMessage', 'N/A')}")
+
+    checkout_url = state.get("checkout_url", "") or tickets99_api.build_booking_url(event)
+    greeting = f"{user_first}, your" if user_first else "Your"
+
+    lines = [
+        f"🎫 *Order Created!*",
+        f"",
+        f"{greeting} order is ready for payment.",
+        f"",
+        f"*{event.get('EventName', '')}*",
+        f"💰 Amount: {cur}{total_to_pay:,.0f}",
+    ]
+    if event_details_block:
+        lines.append(event_details_block)
+    lines += [
+        f"",
+        f"🆔 Order: {order_id}",
+        f"",
+        f"Complete your payment here:",
+        f"{checkout_url}",
+        f"",
+        f"⏱ Link expires in 10 minutes.",
+    ]
     if email:
-        msg += f"\nOnce paid, confirmation will be sent to {email}."
-    return [{"type": "text", "body": msg}]
+        lines.append(f"📩 Confirmation will be sent to {email}")
+
+    msg = "\n".join(lines)
+    return [{"type": "text", "body": msg}] + location_replies
 
 
 # ---------------------------------------------------------------------------
@@ -1198,8 +1728,8 @@ async def _fallback_checkout_url(state: dict) -> list[dict]:
 # Save booking record
 # ---------------------------------------------------------------------------
 
-def _save_booking(state: dict, phone: str, order_id: str = "") -> None:
-    """Append booking to bookings.json."""
+async def _save_booking(state: dict, phone: str, order_id: str = "") -> None:
+    """Save booking to MongoDB (primary) and bookings.json (backup)."""
     import random
     ref = f"TKT-{random.randint(1000, 9999)}"
     event = state["selected_event"]
@@ -1220,6 +1750,13 @@ def _save_booking(state: dict, phone: str, order_id: str = "") -> None:
         "timestamp": datetime.now().isoformat(),
     }
 
+    # Write to MongoDB first
+    try:
+        await user_store.add_booking(phone, booking.copy())
+    except Exception as e:
+        print(f"  [WA] MongoDB booking save failed: {e}")
+
+    # JSON file as backup
     bookings_file = Path(__file__).resolve().parent / "bookings.json"
     existing = []
     if bookings_file.exists():
@@ -1287,6 +1824,16 @@ def _parse_index(text: str, total: int) -> int | None:
         pass
 
     return None
+
+
+def _parse_ticket_selection(text: str, total: int) -> int | None:
+    """Parse ticket selection from interactive list id ('tkt_3') or plain number."""
+    m = re.match(r"tkt_(\d+)", text.strip(), re.IGNORECASE)
+    if m:
+        idx = int(m.group(1))
+        if 0 <= idx < total:
+            return idx
+    return _parse_index(text, total)
 
 
 def _price_str(event: dict) -> str:

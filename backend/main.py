@@ -37,6 +37,7 @@ from intent_classifier import classify_intent
 from booking_handler import start_booking, handle_booking_step
 import vector_store
 from whatsapp_handler import verify_webhook, handle_message
+from database import init_db, close_db
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR.parent / "frontend"
@@ -54,6 +55,12 @@ async def lifespan(app: FastAPI):
     print("\n  Initializing knowledge base...")
     vector_store.initialize()
 
+    # Initialize MongoDB
+    try:
+        await init_db()
+    except Exception as e:
+        print(f"  [WARN] MongoDB not available — running without persistence: {e}")
+
     # Check Ollama
     ollama_ok = await check_ollama_health()
     if ollama_ok:
@@ -69,6 +76,10 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     print("\n  Server shutting down...")
+    try:
+        await close_db()
+    except Exception:
+        pass
 
 
 app = FastAPI(title="Dual-Brand AI Chatbot", lifespan=lifespan)
@@ -127,7 +138,7 @@ async def _handle_chat(brand: str, request: Request) -> JSONResponse:
         # --- Check if user wants to start booking ---
         intent, _ = classify_intent(message)
 
-        if intent == "booking":
+        if intent in ("booking", "attendee"):
             result = await start_booking(session, brand)
             assistant_message = result["message"]
             add_message(conversation_id, "assistant", assistant_message)
@@ -141,6 +152,20 @@ async def _handle_chat(brand: str, request: Request) -> JSONResponse:
 
         # --- Normal RAG pipeline ---
         assistant_message = await generate_response(brand, message, conversation_id)
+
+        # LLM detected indirect booking intent — strip tag and start booking flow
+        if "[START_BOOKING]" in assistant_message:
+            clean_intro = assistant_message.replace("[START_BOOKING]", "").strip()
+            result = await start_booking(session, brand)
+            combined = f"{clean_intro}\n\n{result['message']}" if clean_intro else result["message"]
+            add_message(conversation_id, "assistant", combined)
+            return JSONResponse({
+                "success": True,
+                "message": combined,
+                "sessionId": conversation_id,
+                "showForm": None,
+                "brand": brand,
+            })
 
         # Check for lead form trigger
         show_form = None

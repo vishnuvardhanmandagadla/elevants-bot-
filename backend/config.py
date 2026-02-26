@@ -11,6 +11,10 @@ class Settings(BaseSettings):
     app_port: int = 8000
     chroma_db_path: str = str(BASE_DIR / "chroma_db")
 
+    # MongoDB
+    mongodb_uri: str = "mongodb://localhost:27017"
+    mongodb_db_name: str = "tickets99_chatbot"
+
     # Events API (Tickets99)
     events_api_url: str = "https://tsecure.tickets99.com/api/event/getalleventlistforweb?lang=en"
     events_api_token: str = ""
@@ -30,6 +34,11 @@ class Settings(BaseSettings):
     razorpay_key_id: str = ""
     razorpay_key_secret: str = ""
     razorpay_webhook_secret: str = ""
+
+    # Tickets99 POS/Bot operator credentials (for payment link API)
+    t99_company_id: str = "+TM3392YnwayWlQCl0oqDw=="
+    t99_my_login_id: str = "OkYS7rtzo69afarWAopIKg=="
+    t99_user_login_id: str = "/QJ9j35jT1FYjhNPvP/n5w=="
 
     # Server public URL (for Razorpay callback / WhatsApp webhook)
     public_base_url: str = ""
@@ -137,6 +146,23 @@ INTENT_DEFINITIONS = {
             "i want to book", "want to book", "book now", "reserve ticket",
             "reserve tickets", "buy ticket", "buy tickets", "purchase ticket",
             "get ticket", "get tickets", "i need tickets", "i want tickets",
+            # Registration phrasing
+            "register for event", "register me", "sign me up", "enroll",
+            "register for", "registration",
+            # Purchase variants
+            "purchase tickets", "buy a ticket", "grab tickets", "grab a ticket",
+            # Question forms
+            "can i book", "how to book", "how do i book", "want to attend",
+            # Order phrasing
+            "order tickets", "place order", "place an order",
+            # Polite forms
+            "ticket please", "tickets please", "one ticket",
+            # Hindi common
+            "book karo", "ticket chahiye", "ticket book", "ticket do",
+            "booking karo", "ticket lena",
+            # Seat/spot
+            "reserve a seat", "reserve seats", "reserve a spot",
+            "book a seat", "book a spot",
         ],
         "priority": 9,
     },

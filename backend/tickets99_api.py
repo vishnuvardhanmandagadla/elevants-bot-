@@ -9,6 +9,9 @@ Two base URLs:
 """
 
 import html as html_mod
+import time
+import uuid
+
 import httpx
 
 from config import settings
@@ -112,7 +115,7 @@ async def get_event_overview(
         headers = _auth_headers(token, login_id, company_id)
         resp = await client.get(
             f"{_api_base()}/api/event/geteventoverviewbyeventid",
-            params={"encrypteventid": encrypted_event_id, "lang": "en"},
+            params={"eventid": encrypted_event_id, "userloginid": login_id},
             headers=headers,
         )
         resp.raise_for_status()
@@ -140,10 +143,14 @@ async def get_recurring_dates(
         resp = await client.post(
             f"{_api_base()}/api/event/getreccuringeventdates",
             headers=headers,
-            data={"eventid": encrypted_event_id, "lang": "en"},
+            data={"EventId": encrypted_event_id, "from": "purchase"},
         )
         resp.raise_for_status()
         data = resp.json()
+        # API returns a flat array of slot dicts directly
+        if isinstance(data, list):
+            return data
+        # Fallback: maybe nested under a key
         return data.get("RecurrenceSchedules", data.get("RecurringEventList", []))
     except Exception as e:
         print(f"  [T99-API] get_recurring_dates error: {e}")
@@ -516,6 +523,152 @@ async def confirm_payment(
         return resp.json()
     except Exception as e:
         print(f"  [T99-API] confirm_payment error: {e}")
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# 10b. Create Order with Payment Link (single API — replaces cart flow for paid tickets)
+# ---------------------------------------------------------------------------
+
+async def create_order_with_payment_link(
+    token: str,
+    event_id: str,
+    first_name: str,
+    last_name: str,
+    email: str,
+    phone: str,
+    cart_items: list[dict],
+    total_amount: float,
+    phone_code: str = "IN",
+    currency_id: int = 2,
+    sub_event_id: str = "0",
+    company_name: str = "",
+    job_title: str = "",
+    custom_fields: list[dict] | None = None,
+) -> dict:
+    """Create order + Razorpay payment link in ONE API call.
+
+    Uses addcontactaseventattendeetickectcheckin with purchasetype=17.
+    Backend creates the order, generates a Razorpay payment link, and
+    sends it to the customer's email + SMS automatically.
+
+    cart_items: list of dicts with keys:
+        item_id, item_type (2=ticket), item_name, price, quantity
+
+    Returns full response dict on success (StatusId=1), empty dict on error.
+    """
+    try:
+        client = _get_client()
+        url = f"{_api_base()}/api/company/addcontactaseventattendeetickectcheckin"
+
+        headers = {
+            "Authorization": f"bearer {token}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+
+        # Unique transaction IDs for idempotency
+        ts = int(time.time() * 1000)
+        txn_id = f"TXN_{ts}_{uuid.uuid4().hex[:8]}"
+        idemp_key = f"IDEMP_{ts}_{uuid.uuid4()}"
+
+        company_id = settings.t99_company_id
+        my_login_id = settings.t99_my_login_id
+        user_login_id = settings.t99_user_login_id
+
+        data: dict[str, str] = {
+            # Payment config
+            "purchasetype": "17",           # 17 = Razorpay Payment Link
+            "purchasefrom": "12",           # 12 = POS/Bot
+            "paymentfrom": "1",             # 1 = Razorpay
+            "isfrompayment": "true",
+            "collectedamount": str(total_amount),
+            "currencyid": str(currency_id),
+            # Event
+            "eventid": event_id,
+            "SubEventId": sub_event_id,
+            # Auth/Org (hardcoded POS credentials)
+            "userloginid": user_login_id,
+            "companyid": company_id,
+            "myloginid": my_login_id,
+            # Customer info
+            "firstname": first_name,
+            "lastname": last_name,
+            "email": email,
+            "phonenumber": phone,
+            "phonecode": phone_code,
+            "CompanyName": company_name,
+            "JobTitle": job_title,
+            # Transaction tracking
+            "clientTransactionId": txn_id,
+            "idempotencyKey": idemp_key,
+            "transactionid": "0",
+            "orderid": "",
+            # Flags
+            "isdirectcheckin": "false",
+            "isdirectclaim": "false",
+            "isdirectbadgeprint": "false",
+            "isfromslotbooking": "false",
+            "Checkincomments": "",
+            "AttendeeCaptureImage": "",
+            "bizcardcode": "",
+            "bizcardversion": "",
+            "latitude": "",
+            "longitude": "",
+            "ipaddress": "",
+            "browser": "",
+            "submitcity": "",
+            "submitstate": "",
+            "submitcountry": "",
+            "submitzipcode": "",
+        }
+
+        # Cart items
+        for i, item in enumerate(cart_items):
+            pfx = f"CartItems[{i}]"
+            data[f"{pfx}[EventId]"] = event_id
+            data[f"{pfx}[CompanyId]"] = company_id
+            data[f"{pfx}[ItemType]"] = str(item.get("item_type", 2))
+            data[f"{pfx}[ItemId]"] = str(item["item_id"])
+            data[f"{pfx}[ItemName]"] = item.get("item_name", "")
+            data[f"{pfx}[ItemPrice]"] = str(item["price"])
+            data[f"{pfx}[SelectedQuantity]"] = str(item["quantity"])
+            data[f"{pfx}[TotalAmount]"] = str(item["price"] * item["quantity"])
+            data[f"{pfx}[SerialNumber]"] = str(i + 1)
+            data[f"{pfx}[UniqueItemId]"] = f"Ticket{item['item_id']}"
+            data[f"{pfx}[SubEventIds]"] = sub_event_id if sub_event_id != "0" else ""
+            data[f"{pfx}[IsAffiliatedItem]"] = "false"
+            data[f"{pfx}[IsItSlot]"] = "false"
+            data[f"{pfx}[SubscriptionItems]"] = ""
+
+        # Custom fields (event-specific checkout fields)
+        if custom_fields:
+            for i, field in enumerate(custom_fields):
+                pfx = f"fields[{i}]"
+                data[f"{pfx}[fieldid]"] = str(field.get("fieldid", 0))
+                data[f"{pfx}[fieldtype]"] = field.get("fieldtype", "tb")
+                data[f"{pfx}[fieldtext]"] = field.get("fieldtext", "")
+                data[f"{pfx}[fieldvalue]"] = field.get("fieldvalue", "")
+                data[f"{pfx}[fieldcontactid]"] = "0"
+
+        print(f"  [T99-API] create_order_with_payment_link: event={event_id}, "
+              f"amount={total_amount}, email={email}, phone={phone}")
+
+        resp = await client.post(url, headers=headers, data=data)
+        resp.raise_for_status()
+        result = resp.json()
+
+        print(f"  [T99-API] payment_link response: StatusId={result.get('StatusId')}, "
+              f"OrderId={result.get('OrderId')}, "
+              f"razorpay_orderid={result.get('razorpay_orderid')}, "
+              f"StatusMessage={result.get('StatusMessage')!r}")
+
+        return result
+    except httpx.HTTPStatusError as e:
+        print(f"  [T99-API] create_order_with_payment_link HTTP error: "
+              f"status={e.response.status_code}, body={e.response.text[:500]}")
+        return {}
+    except Exception as e:
+        print(f"  [T99-API] create_order_with_payment_link error: {e}")
         return {}
 
 

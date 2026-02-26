@@ -42,9 +42,20 @@ def _build_prompt(
     intent: str | None,
     language: str,
     rag_context: list[dict],
+    user_context: str = "",
 ) -> list[dict[str, str]]:
     """Assemble the full prompt for the LLM."""
     system_prompt = _load_system_prompt(brand)
+
+    # Inject user profile context (before RAG context)
+    if user_context:
+        system_prompt += (
+            "\n\n--- User Profile ---\n"
+            "You are currently talking to this user. Use their name to greet them warmly.\n"
+            "If they ask about their past bookings, refer to the information below.\n"
+            f"{user_context}\n"
+            "--- End User Profile ---"
+        )
 
     # Add RAG context
     if rag_context:
@@ -258,6 +269,7 @@ async def generate_response(
     brand: str,
     user_message: str,
     session_id: str,
+    user_context: str = "",
 ) -> str:
     """Core RAG pipeline: detect language -> classify intent -> search vectors -> call LLM.
 
@@ -273,7 +285,7 @@ async def generate_response(
     rag_context = vector_search(brand, user_message, top_k=3)
 
     # Step 4: Build prompt and call Ollama
-    messages = _build_prompt(brand, user_message, session_id, intent, language, rag_context)
+    messages = _build_prompt(brand, user_message, session_id, intent, language, rag_context, user_context)
 
     try:
         client = _get_http_client()

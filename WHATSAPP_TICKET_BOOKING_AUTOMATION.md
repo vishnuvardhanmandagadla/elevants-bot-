@@ -2,6 +2,93 @@
 
 ---
 
+## 🛠 Session Updates — Feb 26, 2026
+
+### Topic: MongoDB Integration, LLM Personalization, Smart Booking Detection, UX Cleanup
+
+---
+
+### 🔧 Changes Made
+
+#### 1. MongoDB User Persistence (`database.py` + `user_store.py`)
+- **Already written** in previous session, now **wired into the app**
+- `main.py` calls `init_db()` / `close_db()` in FastAPI lifespan
+- Graceful degradation: if MongoDB is down, server starts with a warning and all features work in degraded mode
+
+#### 2. User Profile Injection into LLM (`rag_chain.py`)
+- `generate_response()` now accepts `user_context` parameter
+- `_build_prompt()` injects a `--- User Profile ---` block into the system prompt (name, email, company, past bookings)
+- LLM greets returning users by name, can reference past bookings when asked
+- Backward-compatible: `user_context=""` default means existing web widget callers unchanged
+
+#### 3. WhatsApp Handler → user_store Integration (`whatsapp_handler.py`)
+- `_lookup_user_by_phone()` rewired: checks MongoDB first → calls skip_registration API only if not cached → stores result
+- `_process_message()` builds `user_context` from MongoDB and passes to `generate_response()`
+- `_save_booking()` is now `async` — writes to MongoDB (primary) + JSON file (backup)
+- `_step_confirm_details()` is now `async` — persists confirmed details to MongoDB
+- Event selection upserts recognized user data to MongoDB via `user_store.upsert_from_api()`
+
+#### 4. 3-Layer Booking Intent Detection
+- **Layer 1 — Keywords** (instant): expanded from 16 → ~45 phrases including Hindi ("book karo", "ticket chahiye"), registration phrasing, purchase variants, polite forms
+- **Layer 2 — Attendee intent** (instant): `attendee` intent (find event, show me events, want to attend) now also triggers booking state machine, not just LLM
+- **Layer 3 — LLM detection** (smart): system prompt instructs LLM to append `[START_BOOKING]` tag when it detects indirect booking intent (e.g. "any concerts this weekend?"). Handler strips the tag and starts booking flow. Works on both WhatsApp and web widget.
+
+#### 5. Webhook Fixes
+- **Status updates** (delivered/read receipts) now filtered out — were triggering message processing
+- **Unsupported message types** (images, stickers, reactions) now silently ignored — were sending "Sorry, I can only handle text" replies unprompted
+
+#### 6. Confirmation Message Cleanup
+- Removed: Google Maps URL (location pin already sent separately), long HTML description dump, Google Calendar link
+- All 3 templates (free ticket, payment link, checkout URL) redesigned with clean formatting
+- Quantity step simplified: removed button options, just asks user to type a number
+
+#### 7. Config Changes (`config.py`)
+- Added `mongodb_uri` and `mongodb_db_name` settings
+- Expanded booking intent keywords (~30 new phrases)
+
+#### 8. System Prompt Updates (both brands)
+- Added user profile instruction: "Greet returning users by first name, reference past bookings when asked"
+- Added `[START_BOOKING]` detection instruction with examples of indirect booking intent
+
+---
+
+### 📋 Files Modified
+
+| File | Changes |
+|------|---------|
+| `backend/config.py` | MongoDB settings + expanded booking keywords |
+| `backend/main.py` | MongoDB lifecycle + `[START_BOOKING]` handling + attendee intent trigger |
+| `backend/rag_chain.py` | `user_context` parameter in `generate_response()` + `_build_prompt()` |
+| `backend/whatsapp_handler.py` | user_store wiring, async _save_booking, webhook fixes, message templates, quantity simplification |
+| `backend/prompts/ticket99_system.txt` | User profile + `[START_BOOKING]` instructions |
+| `backend/prompts/eventitans_system.txt` | Same prompt additions |
+
+### Files NOT Modified (already complete)
+| File | Status |
+|------|--------|
+| `backend/database.py` | Already written, just imported |
+| `backend/user_store.py` | Already written, just imported |
+| `backend/tickets99_api.py` | No changes needed |
+| `backend/booking_handler.py` | Web widget handler, untouched |
+
+---
+
+### 🚀 Outcome
+
+| Feature | Before | After |
+|---------|--------|-------|
+| User recognition | API call every message | MongoDB cache, API only on first contact |
+| LLM knows user | No context | Name, email, company, past bookings in prompt |
+| "any concerts?" | Goes to LLM chat (dead end) | LLM detects intent → starts booking flow |
+| "find events" | LLM chat (dead end) | Triggers booking flow immediately |
+| Booking saved to | JSON file only | MongoDB (primary) + JSON (backup) |
+| WhatsApp status updates | Processed as messages | Filtered out silently |
+| Sticker/image received | "Sorry, I can only handle text" reply | Silently ignored |
+| Confirmation message | Long, messy (calendar URL, maps link, description) | Clean, minimal (date + location only) |
+| Quantity selection | Buttons (1, 2, Other) | Simple "type a number" prompt |
+
+---
+
 ## 🛠 Session Updates — Feb 25, 2026
 
 ### Topic: Returning User Recognition via `skipregistrationwithbizcard`
