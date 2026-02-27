@@ -23,7 +23,20 @@ def get_or_create_session(session_id: str) -> dict[str, Any]:
 
 
 def add_message(session_id: str, role: str, content: str) -> None:
-    """Add a message to the session history."""
+    """Add a message to the session history.
+
+    Long booking confirmations are condensed so the LLM doesn't
+    regurgitate order details, emojis, and summaries in later turns.
+    """
+    if role == "assistant" and len(content) > 200:
+        import re
+        if re.search(
+            r'(?:booking\s+confirmed|order\s+id|your spot is secured|'
+            r'complete your payment|🎉.*all set|🎟)', content, re.IGNORECASE
+        ):
+            # Store a short summary instead of the full booking message
+            content = "[Booking confirmation was sent to the user.]"
+
     session = get_or_create_session(session_id)
     session["messages"].append({
         "role": role,

@@ -200,6 +200,17 @@
         0%, 60%, 100% { transform: translateY(0); }
         30% { transform: translateY(-8px); }
       }
+      .${CONFIG.prefix}-msg.bot.typing-active::after {
+        content: '|';
+        animation: ${CONFIG.prefix}-blink 0.6s infinite;
+        margin-left: 1px;
+        font-weight: 100;
+        color: ${CONFIG.primaryColor};
+      }
+      @keyframes ${CONFIG.prefix}-blink {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0; }
+      }
       #${CONFIG.prefix}-input-area {
         display: flex;
         padding: 12px 16px;
@@ -352,13 +363,42 @@
     }
   }
 
-  function addBotMessage(text) {
+  let typewriterQueue = Promise.resolve();
+
+  function addBotMessage(text, animate = true) {
     const msgs = document.getElementById(`${CONFIG.prefix}-messages`);
     const div = document.createElement("div");
     div.className = `${CONFIG.prefix}-msg bot`;
-    div.textContent = text;
-    msgs.appendChild(div);
-    msgs.scrollTop = msgs.scrollHeight;
+
+    if (!animate || !text) {
+      div.textContent = text || "";
+      msgs.appendChild(div);
+      msgs.scrollTop = msgs.scrollHeight;
+      return;
+    }
+
+    // Queue typewriter so multiple messages don't overlap
+    typewriterQueue = typewriterQueue.then(() => new Promise((resolve) => {
+      div.textContent = "";
+      div.classList.add("typing-active");
+      msgs.appendChild(div);
+      msgs.scrollTop = msgs.scrollHeight;
+
+      let i = 0;
+      const speed = Math.max(15, Math.min(35, 800 / text.length)); // adaptive: slower for short, faster for long
+      function type() {
+        if (i < text.length) {
+          div.textContent += text.charAt(i);
+          i++;
+          msgs.scrollTop = msgs.scrollHeight;
+          setTimeout(type, speed);
+        } else {
+          div.classList.remove("typing-active");
+          resolve();
+        }
+      }
+      type();
+    }));
   }
 
   function addUserMessage(text) {

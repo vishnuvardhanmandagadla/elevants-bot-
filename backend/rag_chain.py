@@ -43,6 +43,7 @@ def _build_prompt(
     language: str,
     rag_context: list[dict],
     user_context: str = "",
+    event_context: str = "",
 ) -> list[dict[str, str]]:
     """Assemble the full prompt for the LLM."""
     system_prompt = _load_system_prompt(brand)
@@ -55,6 +56,17 @@ def _build_prompt(
             "If they ask about their past bookings, refer to the information below.\n"
             f"{user_context}\n"
             "--- End User Profile ---"
+        )
+
+    # Inject live event data
+    if event_context:
+        system_prompt += (
+            "\n\n--- Live Event Data ---\n"
+            "The following is REAL, LIVE data from the Tickets99 API. "
+            "Use ONLY this data when answering about events.\n"
+            f"{event_context}\n"
+            "If the user wants to book, tell them to say \"book tickets\" to start.\n"
+            "--- End Live Event Data ---"
         )
 
     # Add RAG context
@@ -196,7 +208,7 @@ def _get_http_client() -> httpx.AsyncClient:
     return _http_client
 
 
-def _clean_response(answer: str, brand: str, rag_context: list[dict], intent: str | None) -> str:
+def _clean_response(answer: str, brand: str, rag_context: list[dict], intent: str | None, has_event_context: bool = False) -> str:
     """Post-process LLM output to catch hallucinations and enforce quality.
 
     Small models (1.5B) often invent event names, venues, dates etc.
@@ -211,7 +223,7 @@ def _clean_response(answer: str, brand: str, rag_context: list[dict], intent: st
     # is likely to invent fake event names, venues, dates, etc.
     event_intents = {"attendee", "organizer", "cities"}
 
-    should_check_hallucination = intent in event_intents
+    should_check_hallucination = intent in event_intents and not has_event_context
 
     if should_check_hallucination:
         # Collect all known facts from RAG context for verification
@@ -257,6 +269,22 @@ def _clean_response(answer: str, brand: str, rag_context: list[dict], intent: st
             website = brand_config.get("website", "https://www.tickets99.com")
             return f"To explore all currently available events, visit {website} and browse by city, category, or date! We have concerts, comedy shows, theater, sports, and more across 7+ Indian cities."
 
+    # Strip unsolicited booking summaries — the booking system already
+    # sends a proper confirmation; the LLM should not repeat it.
+    # Only allow booking data if user explicitly asked about their bookings.
+    booking_ask_intents = {"booking"}  # intents where user is actively asking about bookings
+    has_booking_data = _re.search(
+        r'(?:booking\s+summary|order\s+id|─{3,}|booking\s+confirmed|'
+        r'🎉.*(?:confirmed|all set)|🎟|🆔\s*order|e-ticket\s+sent|'
+        r'order id:\s*\d|your spot is secured)', lower
+    )
+    if has_booking_data and intent not in booking_ask_intents:
+        # LLM is regurgitating booking data — strip it, keep first sentence
+        first = _re.split(r'(?<=[.!?])\s+', answer)[0]
+        if first:
+            answer = first
+            print(f"  [CLEAN] Stripped unsolicited booking summary (intent={intent})")
+
     # Trim to max 3 sentences to prevent rambling
     sentences = _re.split(r'(?<=[.!?])\s+', answer)
     if len(sentences) > 4:
@@ -270,6 +298,7 @@ async def generate_response(
     user_message: str,
     session_id: str,
     user_context: str = "",
+    event_context: str = "",
 ) -> str:
     """Core RAG pipeline: detect language -> classify intent -> search vectors -> call LLM.
 
@@ -281,11 +310,23 @@ async def generate_response(
     # Step 2: Classify intent
     intent, confidence = classify_intent(user_message)
 
-    # Step 3: Search vector store for relevant context
+    # Step 3: If live event data was provided, return it directly.
+    # The small LLM mangles event lists (conversational fluff, truncation).
+    # The pre-formatted list from event_cache is already clean and complete.
+    if event_context:
+        brand_config = BRAND_CONFIGS.get(brand, {})
+        website = brand_config.get("website", "")
+        return (
+            f"Here are the events currently available:\n\n"
+            f"{event_context}\n\n"
+            f"Say \"book tickets\" to book any of these, or browse more at {website}"
+        )
+
+    # Step 3b: Search vector store for relevant context
     rag_context = vector_search(brand, user_message, top_k=3)
 
     # Step 4: Build prompt and call Ollama
-    messages = _build_prompt(brand, user_message, session_id, intent, language, rag_context, user_context)
+    messages = _build_prompt(brand, user_message, session_id, intent, language, rag_context, user_context, event_context)
 
     try:
         client = _get_http_client()
@@ -306,7 +347,7 @@ async def generate_response(
         answer = data.get("message", {}).get("content", "").strip()
         if answer:
             # Step 5: Post-process to catch hallucinations
-            return _clean_response(answer, brand, rag_context, intent)
+            return _clean_response(answer, brand, rag_context, intent, has_event_context=bool(event_context))
         print("  [WARN] Ollama returned empty response, using fallback")
     except Exception as e:
         print(f"  [WARN] Ollama error: {type(e).__name__}: {e}")

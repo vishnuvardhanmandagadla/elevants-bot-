@@ -38,6 +38,7 @@ from booking_handler import start_booking, handle_booking_step
 import vector_store
 from whatsapp_handler import verify_webhook, handle_message
 from database import init_db, close_db
+import event_cache
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR.parent / "frontend"
@@ -151,7 +152,14 @@ async def _handle_chat(brand: str, request: Request) -> JSONResponse:
             })
 
         # --- Normal RAG pipeline ---
-        assistant_message = await generate_response(brand, message, conversation_id)
+        # Inject live event data when the user asks about events
+        ev_context = ""
+        if event_cache.is_event_inquiry(message):
+            cached = await event_cache.get_cached_events()
+            if cached:
+                ev_context = event_cache.format_events_for_llm(cached)
+
+        assistant_message = await generate_response(brand, message, conversation_id, event_context=ev_context)
 
         # LLM detected indirect booking intent — strip tag and start booking flow
         if "[START_BOOKING]" in assistant_message:

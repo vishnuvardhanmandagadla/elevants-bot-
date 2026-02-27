@@ -51,6 +51,69 @@ def _auth_headers(token: str, login_id: str = "", company_id: str = "") -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Server-level token manager (auto-refresh on 401)
+# ---------------------------------------------------------------------------
+
+_server_token: dict = {
+    "access_token": "",
+    "login_id": "",
+    "expires_at": 0.0,
+}
+
+
+async def _refresh_server_token() -> str:
+    """Refresh the server-level API token using POS credentials."""
+    login_id = settings.t99_my_login_id
+    login_key = settings.t99_user_login_id
+    if not login_id or not login_key:
+        print("  [T99-TOKEN] No POS credentials configured — cannot refresh")
+        return ""
+    try:
+        result = await get_auth_token(login_id, login_key)
+        token = result.get("access_token", "")
+        if token:
+            _server_token["access_token"] = token
+            _server_token["login_id"] = result.get("LoginId", login_id)
+            # Refresh every 50 minutes (tokens typically last ~60 min)
+            _server_token["expires_at"] = time.time() + 50 * 60
+            print("  [T99-TOKEN] Server token refreshed successfully")
+            return token
+        print(f"  [T99-TOKEN] Refresh failed — no access_token in response")
+    except Exception as e:
+        print(f"  [T99-TOKEN] Refresh error: {e}")
+    return ""
+
+
+async def get_server_token() -> str:
+    """Get a valid server-level token, refreshing if expired."""
+    # Use .env token if still valid (first-run bootstrap)
+    if not _server_token["access_token"]:
+        if settings.events_api_token:
+            _server_token["access_token"] = settings.events_api_token
+            _server_token["login_id"] = settings.events_api_user_id
+            # Assume .env token is valid for 10 min from startup
+            _server_token["expires_at"] = time.time() + 10 * 60
+            return settings.events_api_token
+        # No .env token — try to get one from POS credentials
+        return await _refresh_server_token()
+
+    # Check if token is near expiry
+    if time.time() >= _server_token["expires_at"]:
+        refreshed = await _refresh_server_token()
+        if refreshed:
+            return refreshed
+        # Refresh failed — return stale token (may still work)
+        return _server_token["access_token"]
+
+    return _server_token["access_token"]
+
+
+def get_server_login_id() -> str:
+    """Get the login ID associated with the current server token."""
+    return _server_token.get("login_id", "") or settings.events_api_user_id
+
+
+# ---------------------------------------------------------------------------
 # 1. Event Listing  (existing — moved from booking_handler.py)
 # ---------------------------------------------------------------------------
 
@@ -61,12 +124,14 @@ async def fetch_events(
     page: int = 1,
     page_size: int = 100,
 ) -> list[dict]:
-    """Call the Tickets99 events listing API.  Returns list of event dicts."""
-    token = settings.events_api_token
-    user_id = settings.events_api_user_id
+    """Call the Tickets99 events listing API.  Returns list of event dicts.
+    Uses the auto-refreshing server token.
+    """
+    token = await get_server_token()
+    user_id = get_server_login_id()
 
     if not token:
-        print("  [T99-API] No EVENTS_API_TOKEN configured — returning empty list")
+        print("  [T99-API] No token available — returning empty list")
         return []
 
     try:
@@ -89,6 +154,31 @@ async def fetch_events(
                 "IsFromMobile": "true",
             },
         )
+
+        # Token expired — try refresh and retry once
+        if resp.status_code == 401:
+            print("  [T99-API] 401 — refreshing server token and retrying")
+            token = await _refresh_server_token()
+            if token:
+                resp = await client.post(
+                    f"{_api_base()}/api/event/getalleventlistforweb?lang=en",
+                    headers={
+                        "Authorization": f"bearer {token}",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                    data={
+                        "Eventtype": "0",
+                        "SearchBox": search,
+                        "location": location,
+                        "Filtertype": filter_type,
+                        "PageNumber": str(page),
+                        "PageSize": str(page_size),
+                        "SortBy": "0",
+                        "Userloginid": get_server_login_id(),
+                        "IsFromMobile": "true",
+                    },
+                )
+
         resp.raise_for_status()
         data = resp.json()
         events = data.get("GetAllEventsList", [])
@@ -147,6 +237,12 @@ async def get_recurring_dates(
         )
         resp.raise_for_status()
         data = resp.json()
+        print(f"  [T99-API] get_recurring_dates raw response type={type(data).__name__}")
+        if isinstance(data, list) and data:
+            print(f"  [T99-API] get_recurring_dates first entry keys: {list(data[0].keys())}")
+            print(f"  [T99-API] get_recurring_dates first entry: {data[0]}")
+        elif isinstance(data, dict):
+            print(f"  [T99-API] get_recurring_dates dict keys: {list(data.keys())}")
         # API returns a flat array of slot dicts directly
         if isinstance(data, list):
             return data
@@ -174,16 +270,18 @@ async def get_ticket_details(
         client = _get_client()
         headers = _auth_headers(token, login_id, company_id)
         headers["Content-Type"] = "application/x-www-form-urlencoded"
+        form_data = {
+            "EventID": encrypted_event_id,
+            "encrypteventid": encrypted_event_id,
+            "SubEventId": sub_event_id,
+            "Currency": currency,
+            "LoginId": login_id,
+        }
+        print(f"  [T99-API] get_ticket_details request: {form_data}")
         resp = await client.post(
             f"{_api_base()}/api/master/Getticketdetailsbyeventid",
             headers=headers,
-            data={
-                "EventID": encrypted_event_id,
-                "encrypteventid": encrypted_event_id,
-                "SubEventId": sub_event_id,
-                "Currency": currency,
-                "LoginId": login_id,
-            },
+            data=form_data,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -191,6 +289,9 @@ async def get_ticket_details(
         if isinstance(data, list):
             return data
         return data.get("GetTicketByEventId", data.get("Tickets", []))
+    except httpx.HTTPStatusError as e:
+        print(f"  [T99-API] get_ticket_details HTTP {e.response.status_code}: {e.response.text[:500]}")
+        return []
     except Exception as e:
         print(f"  [T99-API] get_ticket_details error: {e}")
         return []

@@ -277,10 +277,13 @@ python main.py
 - `_process_message()` — Routes to booking state machine or RAG chat, with 3-layer intent detection
 - `_lookup_user_by_phone()` — MongoDB-first user lookup with API fallback
 - `_start_booking()` / `_handle_booking_step()` — Full booking state machine (browse → select → date → slot → tickets → quantity → details → OTP → cart → confirm → payment)
-- Send helpers: `send_text()`, `send_buttons()`, `send_list()`, `send_image()`, `send_location()`
+- Send helpers: `send_text()`, `send_buttons()`, `send_list()`, `send_image()`, `send_location()`, `send_cta_url()`
 - Status update filtering, message deduplication, typing indicators
+- Booking timeout (15-min TTL), back navigation at every step, cancel via buttons
+- Interactive ticket selection (buttons for 1-3, list for 4+), sold-out filtering, stock validation
+- CTA URL buttons for payment links ("Pay Now" tappable button)
 
-**Booking flow:** 10-step state machine matching the Tickets99 Android app. Returning users skip detail collection. Free tickets complete instantly; paid tickets get payment links.
+**Booking flow:** 10-step state machine matching the Tickets99 Android app. Returning users skip detail collection. Free tickets complete instantly; paid tickets get CTA URL payment buttons.
 
 #### `backend/database.py` - MongoDB Connection Manager
 **What it does:** Async MongoDB connection using Motor driver with auto-indexing.
@@ -303,7 +306,9 @@ python main.py
 #### `backend/tickets99_api.py` - Centralized Tickets99 API Client
 **What it does:** All 14+ Tickets99 API endpoints in one place.
 
-**Contains:** `fetch_events()`, `get_event_overview()`, `get_ticket_details()`, `get_recurring_dates()`, `skip_registration()`, `send_otp()`, `verify_otp()`, `get_auth_token()`, `save_cart()`, `get_cart_items_by_session()`, `get_payment_summary()`, `create_order()`, `create_order_with_payment_link()`, and helpers.
+**Contains:** `fetch_events()`, `get_event_overview()`, `get_ticket_details()`, `get_recurring_dates()`, `skip_registration()`, `send_otp()`, `verify_otp()`, `get_auth_token()`, `save_cart()`, `get_cart_items_by_session()`, `get_payment_summary()`, `create_order()`, `create_order_with_payment_link()`, token manager (`get_server_token()`, `_refresh_server_token()`), and helpers.
+
+**Token management:** Auto-refreshes API token every 50 minutes with 401 retry. Bootstraps from `.env` on first call.
 
 ---
 
@@ -540,19 +545,30 @@ scripts\start.bat
 ```
 User: "book tickets"
   ↓
-[Event List] → select → [Date/Slot if recurring] → [Ticket Types] → [Quantity]
-  ↓
+[Event List] → select → [Date if recurring] → [Time Slot] → [Ticket Types] → [Quantity]
+  ↓                      (paginated, 10/page)   (if multiple)  (sold-out filtered)
 [Returning user?] → Yes: Confirm prefilled details → OTP → Cart → Pay
                   → No:  Collect name/email/phone → OTP → Cart → Pay
   ↓
-[Free ticket] → Order complete, confirmation sent
-[Paid ticket] → Payment link sent via email/SMS
+[Free ticket] → Order complete + confirmation + map pin
+[Paid ticket] → CTA URL "Pay Now" button → checkout in browser
 ```
+
+**Interactive message types used:**
+- **Buttons** (max 3): ticket selection, quantity quick-tap, confirmations
+- **Lists** (max 10 rows): events, dates, time slots, ticket types
+- **CTA URL**: payment links ("Pay Now" opens checkout)
+- **Location**: map pin after successful booking
+
+**Navigation:** "back" returns to previous step, "cancel" exits flow, 15-min timeout auto-expires.
 
 ### 3-Layer Booking Intent Detection
 1. **Keywords** (instant): "book tickets", "ticket chahiye", "reserve a seat" → ~45 phrases
 2. **Attendee intent** (instant): "find event", "show me events", "want to attend"
 3. **LLM detection** (smart): "any concerts this weekend?", "looking for something fun" → LLM appends `[START_BOOKING]` tag
+
+### Live Event Data Cache
+When users ask "what events are happening?" the bot returns **real event data** from a 10-minute in-memory cache (`event_cache.py`), instead of saying "visit our website."
 
 ## Known Limitations
 
@@ -562,3 +578,5 @@ User: "book tickets"
 | In-memory sessions | Ephemeral booking state lost on restart | MongoDB stores user profiles, not session state |
 | Single server worker | ChromaDB file locking on Windows | Use client-server ChromaDB |
 | OTP via real SMS | Currently uses Tickets99's internal OTP | Integrate SMS gateway |
+| WhatsApp list limit | Max 10 total rows per list message | Paginated with "More" buttons |
+| Razorpay callback | Paid tickets send checkout URL, no webhook confirmation | Implement Razorpay payment webhook |

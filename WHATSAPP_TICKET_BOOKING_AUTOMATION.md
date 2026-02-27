@@ -2,6 +2,474 @@
 
 ---
 
+## 🛠 Session Updates — Feb 27, 2026 (Part 3)
+
+### Topic: Recurring Event Fix — Date/Slot Separation, Grouped Dates, Numeric SubEventId
+
+---
+
+### What Changed
+
+#### 1. Recurring Dates: Flat Array → Grouped by Day
+- **Before:** API returns flat array of 222 entries (every date × time slot combo). Code showed ALL 222 as "dates".
+- **Now:** `_group_dates_by_day()` groups by `EventDate` → ~13 unique dates, each with 17 slots.
+- User sees: "27 Feb 2026 (17 time slots)" instead of 222 separate rows.
+
+#### 2. Separate Date → Time Slot Steps
+- **Step 1:** Pick a date (paginated, 10 per page, unique dates only)
+- **Step 2:** Pick a time slot for that date (paginated, 10 per page since 17 slots > 10 max)
+- **Step 3:** Ticket selection (same as before)
+- If a date has only 1 slot, slot selection is skipped automatically.
+
+#### 3. SubEventId: Encrypted → Numeric
+- **Before:** `_extract_sub_event_id()` returned `EncryptedSubEventId` (e.g. `sBjIwFSyVQa1Nn-U0FaYxA==`). API rejected it: `"Input string was not in a correct format."`
+- **Now:** Returns numeric `SubEventId` (e.g. `82809`). API accepts it.
+- Documented in `RECURRING_EVENT_WHATSAPP_BOT.md` Step 5: _"SubEventId here is the **numeric** SubEventId, NOT the encrypted one."_
+
+#### 4. Slot Pagination + Back Navigation
+- `_build_slot_selection()` now supports pagination (10 per page + "More Slots" / "Back to Dates")
+- Back from tickets → slot selection (if multiple slots) or date selection (if single slot)
+- Back from slots → date selection
+
+---
+
+## 🛠 Session Updates — Feb 27, 2026 (Part 2)
+
+### Topic: Interactive Tickets, Stock Validation, Booking Timeout, Token Auto-Refresh, Back Navigation, CTA URL Payments, Paginated Date Lists
+
+---
+
+### 📊 Current WhatsApp Booking Flow (Complete)
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    USER SENDS MESSAGE                           │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │
+                    ┌──────▼──────┐
+                    │ First msg?  │──Yes──► _lookup_user_by_phone()
+                    │ (per session)│        ├─ MongoDB lookup
+                    └──────┬──────┘        ├─ skip_registration API
+                           │               └─ Greeting: "Hi {name}!"
+                           │                  [BUTTONS: Book Tickets | Events List]
+                           │
+                    ┌──────▼──────────┐
+                    │ wa_booking      │──Yes──┐
+                    │  active?        │       │
+                    └──────┬──────────┘       │
+                           │            ┌─────▼──────────┐
+                           │            │ TTL expired?   │──Yes──► "Session expired"
+                           │            │ (>15 min)      │         (auto-clear state)
+                           │            └─────┬──────────┘
+                           │                  │ No
+                           │            ┌─────▼──────────┐
+                           │            │ Cancel word    │──Yes──► "Booking cancelled"
+                           │            │ or btn_cancel? │
+                           │            └─────┬──────────┘
+                           │                  │ No
+                           │            ┌─────▼──────────┐
+                           │            │ _handle_       │
+                           │            │ booking_step() │
+                           │            └────────────────┘
+                           │ No
+                    ┌──────▼──────┐
+                    │  Intent =   │──Yes──► _start_booking()
+                    │  "booking"? │        (fetch events, show list)
+                    └──────┬──────┘
+                           │ No
+                    ┌──────▼──────┐
+                    │ Event       │──Yes──► get_cached_events()
+                    │ inquiry?    │        format_events_for_llm()
+                    └──────┬──────┘        inject into LLM context
+                           │
+                    ┌──────▼──────┐
+                    │  RAG Pipeline│
+                    │  (Ollama LLM)│
+                    └──────┬──────┘
+                           │
+                    ┌──────▼──────┐
+                    │ Send reply  │
+                    └─────────────┘
+```
+
+---
+
+### 📊 Booking State Machine (Complete Flow with Back Navigation)
+
+```
+_start_booking()
+       │
+       ▼
+┌──────────────┐     ┌──────────────┐
+│ select_event │────►│ Event Overview│ (API: geteventoverviewbyeventid)
+│  [LIST msg]  │     │ isRecurring? │
+│  + [BUTTONS  │     └──────┬───────┘
+│   More/Cancel│            │
+│   if >10]    │            │
+└──────────────┘   ┌────────┼─────────────┐
+                   │ Yes                   │ No
+                   ▼                       ▼
+          ┌────────────────┐     ┌─────────────────┐
+          │  select_date   │     │  select_tickets  │◄── "back"
+          │ [LIST msg]     │     │ [BUTTONS ≤3]     │    from qty
+          │ UNIQUE DATES   │     │ [LIST 4+]        │
+   ┌──────│ (grouped by    │     │ Sold-out filtered│
+   │      │  EventDate)    │     └────────┬─────────┘
+   │      │ 10/page +      │              │
+   │      │ "More Dates"   │              │
+   │      └───────┬────────┘              │
+   │              │                       │
+   │  "back" ◄────┤                       │
+   │  to events   │                       │
+   │      ┌───────▼────────┐              │
+   │      │ Multiple slots?│              │
+   │      │  for this date?│              │
+   │      └───┬────────┬───┘              │
+   │      Yes │        │ No (1 slot)      │
+   │          ▼        │                  │
+   │   ┌─────────────┐ │                  │
+   │   │ select_slot │ │                  │
+   │   │ [LIST msg]  │ │ (skip slot step) │
+   │   │ 10/page +   │ │                  │
+   │   │ "More Slots"│ │                  │
+   │   │ "back" →    │ │                  │
+   │   │  dates      │ │                  │
+   │   └──────┬──────┘ │                  │
+   │          │        │                  │
+   │          ▼        ▼                  │
+   │   ┌──────────────────┐               │
+   │   │  select_tickets  │◄──────────────┘
+   │   │ [BUTTONS/LIST]   │  "back" → slots (if >1) or dates
+   │   │ Sold-out filtered│
+   │   └────────┬─────────┘
+   │            │
+   │     ┌──────▼──────┐
+   │     │ ask_quantity │◄── "back" from details/confirm
+   │     │ [BUTTONS 1-3]│
+   │     │ [TEXT 4+]    │
+   │     └──────┬──────┘
+   │            │
+   │  "back" ◄──┤ (re-shows tickets)
+   │  to tickets│
+   │            │
+   │     ┌──────▼──────────┐     ┌──────────────────┐
+   │     │ Returning user? │─Yes─► confirm_details   │
+   │     │ (skip_reg API)  │     │ [BUTTONS msg]     │
+   │     └──────┬──────────┘     │ "Use saved info?" │
+   │            │ No             └────────┬──────────┘
+   │            │                         │
+   │     ┌──────▼──────┐                  │
+   │     │ collect_    │◄─────────────────┘ (if "Edit" or new user)
+   │     │ details     │
+   │     │ [TEXT msgs] │  name → email → phone → [company → designation]
+   │     │ "back" goes │  ("back" = previous field, or back to qty)
+   │     └──────┬──────┘
+   │            │
+   │     ┌──────▼──────┐
+   │     │  send_otp   │  (API: companyregistration)
+   │     │ [BUTTONS]   │  [Send OTP | Cancel]
+   │     └──────┬──────┘
+   │            │
+   │     ┌──────▼──────┐
+   │     │ verify_otp  │  (API: verifycompanyverificationcode)
+   │     │ [TEXT msg]   │  → get_auth_token → bearer token
+   │     └──────┬──────┘  (3 attempts max → fallback to CTA URL)
+   │            │
+   │     ┌──────▼──────┐
+   │     │ create_cart │  (API: saveusercartitemsfromapp)
+   │     │ [auto]      │  → session_id + checkout_url
+   │     └──────┬──────┘
+   │            │
+   │     ┌──────▼──────────┐
+   │     │    confirm       │
+   │     │ [BUTTONS msg]    │  [Pay ₹X | Cancel]
+   │     │ "back" → qty    │
+   │     └──────┬───────────┘
+   │            │ Yes
+   │     ┌──────▼──────────────────────────────────────────┐
+   │     │ _step_create_order                               │
+   │     │  1. getcartitemsbysession (verify cart)           │
+   │     │  2. getpaymentsummarybysession (fee breakdown)   │
+   │     │  3. savecheckoutdata (create order)               │
+   │     └──────┬──────────────────────────────────────┬────┘
+   │            │                                      │
+   │     ┌──────▼──────┐                        ┌──────▼──────────┐
+   │     │ FREE ticket │                        │ PAID ticket     │
+   │     │ Order done! │                        │ [CTA URL msg]   │
+   │     │ [TEXT msg]  │                        │ "Pay Now" button │
+   │     │ [LOCATION]  │                        │ [LOCATION]       │
+   │     └─────────────┘                        └─────────────────┘
+   │
+   │  At any step: "cancel"/"stop"/"exit"/"btn_cancel" → Booking cancelled
+   │  At any step: "back"/"go back"/"previous"/"btn_back" → Previous step
+   └──────────────────────────────────────────────────────────────────────
+```
+
+---
+
+### 📱 WhatsApp Message Types Used
+
+| Step | Message Type | Description | Max Items | User Input |
+|------|-------------|-------------|-----------|------------|
+| Event list | **Interactive List** | Tappable dropdown rows | 10 per list + **"More Events" button** | Tap row or `evt_N` |
+| Date selection | **Interactive List** | Unique dates (grouped by day), 10/page + **"More Dates"** btn | 10 per list | Tap row or `date_N` |
+| Slot selection | **Buttons** (1-3) or **List** (4+) | Time slots for selected date, 10/page + **"More Slots"** btn | 3 / 10 | Tap or `slot_N` |
+| Ticket selection | **Buttons** (1-3) or **List** (4+) | Sold-out tickets auto-filtered | 3 / 10 | Tap or `tkt_N` |
+| Quantity | **Buttons** (max 1-3) or **Text** (4+) | Quick-tap for small ranges | 3 | Tap `qty_N` or type number |
+| Confirm details | **Buttons** | "Yes, continue" / "Edit details" | 2 | Tap button |
+| Collect details | **Text** | Sequential field prompts ("back" = prev field) | -- | Type value |
+| OTP prompt | **Buttons** | "Send OTP" / "Cancel" | 2 | Tap button |
+| OTP verify | **Text** | Enter code, or [Resend / Cancel] buttons on fail | -- | Type code |
+| Booking summary | **Buttons** | "Pay ₹X" or "Confirm" / "Cancel" | 2 | Tap button |
+| Free ticket done | **Text** + **Location** | Confirmation + tappable map pin | -- | Read-only |
+| Paid ticket | **CTA URL** + **Location** | "Pay Now" tappable button opens checkout URL + map | -- | Tap button |
+| Pagination (events) | **Buttons** | Separate "More Events" / "Cancel" message | 2 | Tap button |
+| Fallback | **CTA URL** | "Book Now" button opens event page | -- | Tap button |
+
+---
+
+### 🔧 Changes Made (Part 2)
+
+#### 1. Ticket Selection → Interactive Messages
+- **Before:** Plain text "Reply with the ticket number (e.g. 1)"
+- **Now:** **Buttons** (1-3 tickets) or **Interactive List** (4+ tickets) with price + availability
+- Sold-out tickets (`AvailableQuantity == 0`) are **automatically filtered out**
+- If ALL tickets sold out, user sees "All tickets are sold out" message
+
+#### 2. Quantity Selection → Buttons for Small Ranges
+- **Before:** Always plain text "How many tickets? (1-N)"
+- **Now:** **Buttons** for 1-3 max (quick tap) / Text for 4+ max
+- Validates against `AvailableQuantity` — "Sorry, only *3* tickets left"
+
+#### 3. Booking Flow Timeout (15-minute TTL)
+- `started_at` timestamp stored when booking begins
+- Auto-expires stale sessions: "Your previous booking session expired"
+- `_fallback_checkout_url` now sets `active = False` (was leaving `step = "done"` which caused errors)
+
+#### 4. API Token Auto-Refresh (`tickets99_api.py`)
+- New token manager: `get_server_token()` / `get_server_login_id()`
+- Bootstraps from `.env` token on startup
+- Auto-refreshes every 50 minutes using POS credentials
+- **401 retry**: If API returns 401, refreshes token and retries once
+- All `settings.events_api_token` usages replaced with token manager
+
+#### 5. "Go Back" Navigation at Every Step
+- `BACK_WORDS`: "back", "go back", "previous", "prev", `btn_back`
+- **Ticket selection** → back to event list (or date list if recurring)
+- **Quantity** → back to ticket selection (re-fetches tickets)
+- **Collect details** → back to previous field, or back to quantity if on first field
+- **Confirm** → back to quantity selection
+
+#### 6. CTA URL Payment Button
+- **Before:** Payment link as plain text URL in message body
+- **Now:** **Interactive CTA URL button** ("Pay Now") — tappable, opens checkout in browser
+- Applied to: paid ticket confirmation, order-failed fallback, OTP-failed fallback
+
+#### 7. Recurring Dates: Grouped + Paginated + Separate Slot Step
+- API returns flat array (e.g. 222 entries = 13 days × 17 slots). Now **grouped by EventDate** via `_group_dates_by_day()`
+- Shows **unique dates** with slot count: "27 Feb 2026 (17 time slots)"
+- 10 dates per page, **"More Dates" / "Back to Events"** buttons
+- After date selection → **time slot list** (paginated, 10/page + "More Slots" / "Back to Dates")
+- If date has only 1 slot → slot step skipped automatically
+- `_extract_sub_event_id()` now returns **numeric** `SubEventId` (not encrypted) — fixes API 400 error
+- WhatsApp API limits lists to **10 total rows**, so pagination is required
+
+#### 8. Separate Pagination Buttons (Events)
+- **Before:** "More events" was a row inside the list (wasting a slot)
+- **Now:** Separate **buttons message** after the list: "More Events" / "Cancel"
+- Full 10 event rows in the list, no slot wasted
+
+---
+
+### 🆕 New Feature: Live Event Data Cache (`event_cache.py`)
+
+When users ask "what events are happening?" the bot now responds with **real event data** instead of "visit our website."
+
+**How it works:**
+```
+User: "what events are happening?"
+  │
+  ├─ is_event_inquiry(text) → True  (regex: 50+ patterns)
+  │
+  ├─ get_cached_events()
+  │   ├─ Cache hit (< 10 min old) → return cached
+  │   └─ Cache miss → tickets99_api.fetch_events() → cache → return
+  │
+  ├─ format_events_for_llm(events, max=15)
+  │   → "1. Concert X — Mar 5, 7PM — Hyderabad — ₹500"
+  │   → "2. Workshop Y — Mar 8, 10AM — Mumbai — Free"
+  │   → ...
+  │
+  └─ generate_response(..., event_context="...")
+      → LLM sees real data → responds with actual events
+      → Hallucination check SKIPPED (real data provided)
+```
+
+**Inquiry detection covers:**
+- English: "what events", "any shows", "concerts near me", "what's happening", "I'm bored", "things to do"
+- Hindi/Hinglish: "kya events hai", "events dikhao", "koi show hai", "kuch ho raha hai"
+- Telugu: "events enti", "events cheppandi"
+- Typos: "evnts", "evets", "evenst"
+- Casual: "entertain me", "surprise me", "weekend plans", "where should I go"
+
+**Cache:**
+- TTL: 10 minutes
+- On API failure: keeps stale data (never wipes cache)
+- Logs: `[EVENT-CACHE] Serving from cache (29 events, age 342s)`
+
+---
+
+### 🔧 Changes Made
+
+#### 1. `backend/event_cache.py` (NEW)
+- `get_cached_events()` — 10-min TTL cache around `tickets99_api.fetch_events()`
+- `is_event_inquiry(text)` — 50+ regex patterns (English, Hindi, Telugu, typos)
+- `format_events_for_llm(events, max=15)` — Numbered list with name, date, venue, price
+
+#### 2. `backend/rag_chain.py` — Event context injection
+- `generate_response()` accepts `event_context` parameter
+- `_build_prompt()` injects `--- Live Event Data ---` block into system prompt
+- `_clean_response()` skips hallucination check when real event data is present
+- `_clean_response()` strips unsolicited booking summaries from LLM responses (gratitude/farewell intents)
+
+#### 3. `backend/whatsapp_handler.py` — Interactive lists + confirmation redesign
+
+**Date selection (recurring events):**
+- Was: Plain text list with "Reply with the number" (not tappable)
+- Now: **Interactive List** — flat API data grouped by day, unique dates only
+- Paginated: 10 dates per page + "More Dates" / "Back to Events" buttons
+- Separate time slot step after date selection
+
+**Slot selection:**
+- Was: Plain text list
+- Now: **Interactive List** (4+ slots) or **Buttons** (1-3 slots), paginated if >10
+
+**`send_location()` restored:**
+- Sends interactive map pin via WhatsApp API
+- Reply dispatch loop handles `type: "location"` messages
+
+**Booking confirmation (FREE ticket) redesigned:**
+```
+🎉 *Booking Confirmed — You're All Set!*
+
+*Vishnu*, your spot is secured! Here are your booking details:
+
+🎪 *BELIEVE THIS IS IT CONVENTION 2025*
+🎟 Testing1 × 2
+🆔 Order ID: 20260227103535805387
+👤 Vishnu Mandagadla
+📅 2025 December 31 6:00 PM - 2026 June 30 11:00 PM IST
+📍 Gorakhpur chidiyaghar, Gorakhpur
+
+✉️ Confirmation & e-ticket sent to *vishnuvardhanmandagadla@gmail.com*
+
+✨ _We can't wait to see you there — it's going to be an amazing experience!_
+
+📍 [Interactive Map Pin — tappable, opens navigation]
+```
+
+**Booking confirmation (PAID ticket) redesigned:**
+```
+🎫 *Almost There — Complete Your Payment!*
+
+*Vishnu*, your tickets are reserved and waiting for you:
+
+🎪 *BELIEVE THIS IS IT CONVENTION 2025*
+🎟 VIP Pass × 1
+🆔 Order ID: 20260227104012345678
+💰 Amount: *₹5,000*
+📅 2025 December 31 6:00 PM IST
+📍 Gorakhpur chidiyaghar, Gorakhpur
+
+👉 *Pay now to confirm your spot:*
+https://www.tickets99.com/buy/believeit-event/ticket?session=...
+
+⏱ _This link expires in 10 minutes — don't miss out!_
+
+✉️ Once paid, your e-ticket will be sent to *vishnu@email.com*
+
+📍 [Interactive Map Pin]
+```
+
+**Event data in confirmation:**
+- Date, location, venue from `event_overview` API (`eventstartdate`, `eventlocation`, `city`)
+- Location pin from `latitude` + `longitude` fields
+- Renders as tappable map in WhatsApp (opens Google Maps / Apple Maps)
+
+#### 4. `backend/main.py` — Event cache for web widget
+- Same event inquiry detection + cache injection for web chat endpoint
+
+#### 5. `backend/prompts/ticket99_system.txt` + `eventitans_system.txt`
+- "If live event data is provided, use ONLY that data" (replaces "never invent events")
+- "NEVER volunteer booking summaries unprompted"
+- "When user says thanks after booking, respond briefly — don't repeat details"
+
+---
+
+### 📋 Files Modified
+
+| File | Action | Changes |
+|------|--------|---------|
+| `backend/event_cache.py` | **NEW** | TTL cache + inquiry detection + LLM formatter |
+| `backend/rag_chain.py` | Modified | `event_context` param, anti-hallucination skip, booking summary stripping |
+| `backend/whatsapp_handler.py` | Modified | Interactive lists for dates/slots, `send_location()`, confirmation redesign |
+| `backend/main.py` | Modified | Event cache injection for web widget |
+| `backend/prompts/ticket99_system.txt` | Modified | Live data rule, no unsolicited summaries |
+| `backend/prompts/eventitans_system.txt` | Modified | Same prompt updates |
+
+---
+
+### 🧪 Test Results (17/17 Passed)
+
+| # | Test | Input | Expected | Result |
+|---|------|-------|----------|--------|
+| 1 | Ticket selection as buttons | Select event | Buttons with ticket names + prices | ✅ PASS |
+| 2 | Sold-out tickets filtered | 3 tickets (1 sold out) | Only 2 shown | ✅ PASS |
+| 3 | Quantity prompt | Select VIP (max 5) | Text "1-5" range | ✅ PASS |
+| 4 | Back from quantity | "back" | Returns to ticket buttons | ✅ PASS |
+| 5 | Back from tickets | "back" | Returns to event list | ✅ PASS |
+| 6 | More Events button | `btn_more_events` | Page 2 (11-15) shown | ✅ PASS |
+| 7 | Cancel via button | `btn_cancel` | "Booking cancelled" | ✅ PASS |
+| 8 | Booking timeout | Expire + send msg | "Session expired" | ✅ PASS |
+| 9 | Recurring date list | Select recurring event | Paginated list + slot hint | ✅ PASS |
+| 10 | More Dates button | `btn_more_dates` | Page 2 dates shown | ✅ PASS |
+| 11 | Quantity > max | Type "6" (max 5) | "between 1 and 5" | ✅ PASS |
+| 12 | Back from details | "back" at first field | Returns to quantity | ✅ PASS |
+| 13 | Fallback active=False | Trigger fallback | active=False, CTA URL | ✅ PASS |
+| 14 | Paginated dates | 35 dates | Page 1 (10), "More Dates" btn | ✅ PASS |
+| 15 | Slot hint | Recurring with slots | "You'll pick a time slot next" | ✅ PASS |
+| 16 | Date-only labels | Date list | No time in labels | ✅ PASS |
+| 17 | Slot selection | Pick date with 2 slots | Buttons: "10:00 AM - 12:00 PM" etc. | ✅ PASS |
+
+---
+
+### 🚀 Outcome
+
+| Feature | Before | After |
+|---------|--------|-------|
+| "What events are happening?" | "Visit our website" (LLM has no data) | Lists 15 real events with names, dates, prices |
+| Event cache | No cache | 10-min TTL, `[EVENT-CACHE]` logs |
+| Ticket selection | Plain text "Reply with number" | **Buttons** (1-3) or **Interactive List** (4+) with prices |
+| Sold-out tickets | Shown in list, fails at cart | **Filtered out** automatically |
+| Quantity validation | Only checks max per order | Also checks `AvailableQuantity` — "only *3* left" |
+| Quantity input | Always plain text | **Buttons** for 1-3 max, text for 4+ |
+| Date selection (recurring) | 222 flat slots shown as "dates" | **Grouped by day** → ~13 unique dates + "More Dates" / "Back" buttons |
+| Date vs time slot | Date + time mixed, no separation | Date only → slot selection → tickets (3 clear steps) |
+| Slot selection | Plain text | **Paginated list** (10/page) + "More Slots" / "Back to Dates" buttons |
+| SubEventId format | Encrypted string → API 400 error | **Numeric** SubEventId → API accepts correctly |
+| Back navigation | Cancel-only (restart entire flow) | **"back"** at every step returns to previous |
+| Payment link | Plain text URL in message | **CTA URL button** — "Pay Now" tappable button |
+| Event pagination | "More" row wasting a list slot | **Separate buttons message** after list |
+| Booking timeout | Stale state lives forever | **15-min TTL** auto-expires with message |
+| API token | Static from `.env`, breaks when expired | **Auto-refresh** every 50 min + 401 retry |
+| Fallback URL | Sets step="done" → error on next msg | Sets `active=False` → clean exit |
+| Booking confirmation (free) | "Congratulgreetingations" (typo) | Clean confirmation with event details + map pin |
+| Booking confirmation (paid) | Plain text with URL | **CTA URL** "Pay Now" button + event details + map |
+| LLM post-booking | Unsolicited "Booking Summary" | Stripped by `_clean_response` + prompt rules |
+| Location pin | Removed | **Restored** — tappable map after confirmation |
+
+---
+
 ## 🛠 Session Updates — Feb 26, 2026
 
 ### Topic: MongoDB Integration, LLM Personalization, Smart Booking Detection, UX Cleanup
